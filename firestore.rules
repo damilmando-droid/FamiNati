@@ -1,0 +1,2227 @@
+rules_version = '2';
+
+// FamiNati - reglas versión 2026-11-05-r6 (eliminar actividades y ventas con reverso en caja; menos expresiones por solicitud; boletas visibles para el asociado)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // 1. FUNCIONES GENERALES DE AUTENTICACIÓN Y AUTORIZACIÓN
+    // =========================================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profilePath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    // Construye la ruta del movimiento de caja asociado a una actividad.
+    // Firestore Rules no admite concatenar texto directamente dentro de $(...).
+    function activityCashMovementPath(natilleraId, actividadId) {
+      let movimientoId = "actividad-" + actividadId;
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(movimientoId);
+    }
+
+    function ticketSalePath(natilleraId, saleId) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/ventasBoletas/$(saleId);
+    }
+
+    function ticketPaymentPath(natilleraId, saleId, paymentId) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/ventasBoletas/$(saleId)/pagos/$(paymentId);
+    }
+
+    function ticketPaymentCashMovementPath(natilleraId, paymentId) {
+      let movimientoId = "boletas-" + paymentId;
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(movimientoId);
+    }
+
+    function ticketExpenseCashMovementPath(natilleraId, saleId) {
+      let movimientoId = "boletas-gasto-" + saleId;
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(movimientoId);
+    }
+
+    // Movimiento de caja que revierte el resultado neto de una actividad eliminada.
+    function activityReversalCashMovementPath(natilleraId, actividadId) {
+      let movimientoId = "reverso-actividad-" + actividadId;
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(movimientoId);
+    }
+
+    // Firestore limita a 1.000 las expresiones evaluadas por solicitud (una transacción completa).
+    // Por eso estas funciones son livianas: la coherencia del monto la valida UNA sola vez la regla
+    // de creación del movimiento de caja (ticketRefundMovementMatches).
+
+    // El movimiento de reverso debe coincidir en tipo y monto con el efecto neto de la venta
+    // (recaudado menos gastos de cierre): egreso si dejó ganancia, ingreso si dejó pérdida.
+    function ticketRefundMovementMatches(venta, tipo, monto) {
+      let neto = venta.totalRecaudado - venta.get("gastosCierre", 0);
+      return (tipo == "EGRESO" && monto == neto)
+        || (tipo == "INGRESO" && monto == 0 - neto);
+    }
+
+    // Si el efecto neto es distinto de cero, el movimiento de reverso debe crearse en la misma
+    // transacción (su monto y tipo los valida la regla de movimientosCaja).
+    function ticketSaleRefundOk(natilleraId, ventaId, venta) {
+      return venta.totalRecaudado == venta.get("gastosCierre", 0)
+        || existsAfter(ticketRefundCashMovementPath(natilleraId, ventaId));
+    }
+
+    // Una actividad de venta de boletas solo se elimina junto con su venta, que se borra en la
+    // misma transacción revirtiendo su efecto neto en caja.
+    function closedSaleActivityDeletable(natilleraId, actividadId, ventaId) {
+      let venta = get(ticketSalePath(natilleraId, ventaId)).data;
+      return venta.actividadId == actividadId
+        && !existsAfter(ticketSalePath(natilleraId, ventaId))
+        && ticketSaleRefundOk(natilleraId, ventaId, venta);
+    }
+
+    // Movimiento de caja que devuelve el recaudo de una venta de boletas eliminada.
+    function ticketRefundCashMovementPath(natilleraId, saleId) {
+      let movimientoId = "boletas-devolucion-" + saleId;
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(movimientoId);
+    }
+
+    function activeAdmin() {
+      return signedIn()
+        && exists(profilePath(request.auth.uid))
+        && get(profilePath(request.auth.uid)).data.activo == true
+        && get(profilePath(request.auth.uid)).data.rol == "ADMIN";
+    }
+
+    function adminNatilleraId() {
+      return get(profilePath(request.auth.uid)).data.natilleraId;
+    }
+
+    // Verifica que el usuario sea administrador activo de la natillera con UNA sola
+    // lectura del perfil. Cada transacción de Firestore tiene un presupuesto total
+    // de 20 accesos a documentos (get/exists/getAfter) para todas sus escrituras;
+    // por eso se evita repetir exists() + get() sobre el mismo documento.
+    // Si el perfil no existe, get() falla y la regla se deniega.
+    function activeAdminFor(natilleraId) {
+      let perfil = get(profilePath(request.auth.uid)).data;
+      return signedIn()
+        && perfil.activo == true
+        && perfil.rol == "ADMIN"
+        && perfil.natilleraId == natilleraId;
+    }
+
+    function activeAssociateFor(natilleraId) {
+      return signedIn()
+        && exists(profilePath(request.auth.uid))
+        && get(profilePath(request.auth.uid)).data.activo == true
+        && get(profilePath(request.auth.uid)).data.rol == "ASOCIADO"
+        && get(profilePath(request.auth.uid)).data.natilleraId
+             == natilleraId;
+    }
+
+    // Asociados autorizados a consultar actividades y/o sus resultados.
+    function canViewActivitiesFor(natilleraId) {
+      return activeAssociateFor(natilleraId)
+        && (
+          !get(profilePath(request.auth.uid)).data.keys().hasAny(["permisos"])
+          || (
+            get(profilePath(request.auth.uid)).data.permisos is map
+            && (
+              !get(profilePath(request.auth.uid)).data.permisos.keys().hasAny(["actividadesRealizadas"])
+              || get(profilePath(request.auth.uid)).data.permisos.actividadesRealizadas == true
+              || !get(profilePath(request.auth.uid)).data.permisos.keys().hasAny(["resultadosActividades"])
+              || get(profilePath(request.auth.uid)).data.permisos.resultadosActividades == true
+            )
+          )
+        );
+    }
+
+    // Permiso independiente para consultar cifras de ingresos, gastos y resultados.
+    function canViewActivityResultsFor(natilleraId) {
+      return activeAssociateFor(natilleraId)
+        && (
+          !get(profilePath(request.auth.uid)).data.keys().hasAny(["permisos"])
+          || (
+            get(profilePath(request.auth.uid)).data.permisos is map
+            && (
+              !get(profilePath(request.auth.uid)).data.permisos.keys().hasAny(["resultadosActividades"])
+              || get(profilePath(request.auth.uid)).data.permisos.resultadosActividades == true
+            )
+          )
+        );
+    }
+
+    // =========================================================
+    // 2. VALIDACIÓN DEL CATÁLOGO DE PERMISOS
+    // =========================================================
+
+    function validPermissions(p) {
+      return p is map
+        && p.keys().hasAll([
+          "actividadesRealizadas",
+          "resultadosActividades",
+          "gananciasGenerales",
+          "directorioAsociados",
+          "miAhorroAcumulado",
+          "misPrestamosPagos",
+          "ahorrosMenoresACargo",
+          "ahorrosTodosAsociados",
+          "prestamosTodosAsociados",
+          "movimientosGeneralesCaja",
+          "informesCierreAnual"
+        ])
+        && p.keys().hasOnly([
+          "actividadesRealizadas",
+          "resultadosActividades",
+          "gananciasGenerales",
+          "directorioAsociados",
+          "miAhorroAcumulado",
+          "misPrestamosPagos",
+          "ahorrosMenoresACargo",
+          "ahorrosTodosAsociados",
+          "prestamosTodosAsociados",
+          "movimientosGeneralesCaja",
+          "informesCierreAnual"
+        ])
+        && p.actividadesRealizadas is bool
+        && p.resultadosActividades is bool
+        && p.gananciasGenerales is bool
+        && p.directorioAsociados is bool
+        && p.miAhorroAcumulado is bool
+        && p.misPrestamosPagos is bool
+        && p.ahorrosMenoresACargo is bool
+        && p.ahorrosTodosAsociados is bool
+        && p.prestamosTodosAsociados is bool
+        && p.movimientosGeneralesCaja is bool
+        && p.informesCierreAnual is bool;
+    }
+
+    // El permiso de menores se aplica al asociado responsable.
+    // Los perfiles antiguos sin el campo conservan el valor
+    // predeterminado habilitado, tal como hace la aplicación.
+    function canViewMinorSavings(natilleraId) {
+      return activeAssociateFor(natilleraId)
+        && (
+          !get(profilePath(request.auth.uid)).data.keys()
+              .hasAny(["permisos"])
+          || (
+            get(profilePath(request.auth.uid)).data.permisos is map
+            && (
+              !get(profilePath(request.auth.uid)).data.permisos.keys()
+                  .hasAny(["ahorrosMenoresACargo"])
+              || get(profilePath(request.auth.uid))
+                   .data.permisos.ahorrosMenoresACargo == true
+            )
+          )
+        );
+    }
+
+    // El asociado solo puede consultar sus préstamos cuando
+    // tiene habilitado el permiso correspondiente.
+    function canViewOwnLoans(natilleraId) {
+      return activeAssociateFor(natilleraId)
+        && (
+          !get(profilePath(request.auth.uid)).data.keys()
+              .hasAny(["permisos"])
+          || (
+            get(profilePath(request.auth.uid)).data.permisos is map
+            && (
+              !get(profilePath(request.auth.uid)).data.permisos.keys()
+                  .hasAny(["misPrestamosPagos"])
+              || get(profilePath(request.auth.uid))
+                   .data.permisos.misPrestamosPagos == true
+            )
+          )
+        );
+    }
+
+    // El permiso de caja se aplica explícitamente a asociados.
+    // El administrador activo siempre puede consultar la caja de su natillera.
+    function canViewCashbox(natilleraId) {
+      return activeAssociateFor(natilleraId)
+        && get(profilePath(request.auth.uid)).data.permisos is map
+        && get(profilePath(request.auth.uid)).data.permisos.movimientosGeneralesCaja == true;
+    }
+
+
+    // ---------------------------------------------------------
+    // Auxiliares de ahorro: cada documento se lee una sola vez
+    // con let, para no consumir el límite de llamadas de acceso.
+    // ---------------------------------------------------------
+    function ahorroPath(natilleraId, id) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosAhorro/$(id);
+    }
+
+    function cajaPath(natilleraId, id) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(id);
+    }
+
+    // Valida que, al terminar el batch, el movimiento de ahorro
+    // respalde exactamente este ingreso de caja.
+    function ahorroRespaldaCaja(natilleraId, movimientoId, caja) {
+      let ahorroId = caja.ahorroMovimientoId;
+      let ahorro = getAfter(ahorroPath(natilleraId, ahorroId)).data;
+      return existsAfter(ahorroPath(natilleraId, ahorroId))
+        && ahorro.cajaMovimientoId == movimientoId
+        && ahorro.monto == caja.monto
+        && ahorro.medio == caja.medio
+        && ahorro.referencia == caja.referencia
+        && ahorro.nota == caja.nota
+        && ahorro.titularTipo == caja.titularTipo
+        && ahorro.titularId == caja.titularId
+        && ahorro.titularNombre == caja.titularNombre
+        && ahorro.responsableUid == caja.responsableUid
+        && ahorro.responsableNombre == caja.responsableNombre
+        && ahorro.fechaMovimiento == request.time
+        && ahorro.creadoAt == request.time
+        && ahorro.registradoPor == request.auth.uid;
+    }
+
+    // Valida que, al terminar el batch, exista el ingreso de caja
+    // que corresponde a este movimiento de ahorro.
+    function cajaRespaldaAhorro(natilleraId, movimientoAhorroId, ahorro) {
+      let cajaId = ahorro.cajaMovimientoId;
+      let caja = getAfter(cajaPath(natilleraId, cajaId)).data;
+      return existsAfter(cajaPath(natilleraId, cajaId))
+        && caja.ahorroMovimientoId == movimientoAhorroId
+        && caja.monto == ahorro.monto
+        && caja.titularTipo == ahorro.titularTipo
+        && caja.titularId == ahorro.titularId
+        && caja.registradoPor == request.auth.uid;
+    }
+
+
+    // ---------------------------------------------------------
+    // Auxiliares de pagos de préstamos: cada documento relacionado
+    // se lee una sola vez con let para no superar el límite de
+    // llamadas de acceso (10 por operación, 20 por transacción).
+    // ---------------------------------------------------------
+    function loanPath(natilleraId, loanId) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId);
+    }
+
+    function pagoPath(natilleraId, loanId, pagoId) {
+      return /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/pagos/$(pagoId);
+    }
+
+    // Política de distribución capital/intereses según el tipo de pago.
+    // "loan" es el préstamo ANTES del pago.
+    function distribucionPagoValida(p, loan) {
+      let interesPend = loan.interesTotal - loan.get("interesAbonado", 0);
+      let capitalPend = loan.montoAprobado - loan.get("capitalAbonado", 0);
+      return (p.tipoPago == "CUOTA"
+          && p.capitalAplicado == 0
+          && p.interesAplicado == p.monto
+          && p.monto <= interesPend)
+        || (p.tipoPago == "CUOTA"
+          && p.interesAplicado == interesPend
+          && p.capitalAplicado == p.monto - p.interesAplicado
+          && p.monto > p.interesAplicado)
+        || (p.tipoPago == "ABONO_CAPITAL"
+          && p.interesAplicado == 0
+          && p.capitalAplicado == p.monto
+          && p.monto <= capitalPend)
+        || (p.tipoPago == "SOLO_INTERESES"
+          && p.capitalAplicado == 0
+          && p.interesAplicado == p.monto
+          && p.monto <= interesPend);
+    }
+
+    // Regla de CREATE del pago: coincide con el préstamo (antes/después)
+    // y con el ingreso de caja que se crea en el mismo batch/transacción.
+    function pagoCoincideConPrestamoYCaja(natilleraId, loanId, pagoId, p) {
+      let loanB = get(loanPath(natilleraId, loanId)).data;
+      let loanA = getAfter(loanPath(natilleraId, loanId)).data;
+      let caja = getAfter(cajaPath(natilleraId, pagoId)).data;
+      return exists(loanPath(natilleraId, loanId))
+        && loanB.natilleraId == natilleraId
+        && loanB.estado in ["DESEMBOLSADO", "PAGO_PARCIAL"]
+        && p.responsableUid == loanB.responsableUid
+        && p.responsableNombre == loanB.responsableNombre
+        && p.saldoAnterior == loanB.saldoPendiente
+        && p.totalAbonadoAnterior == loanB.get("totalAbonado", 0)
+        && p.capitalAplicado == loanA.capitalAbonado - loanB.get("capitalAbonado", 0)
+        && p.interesAplicado == loanA.interesAbonado - loanB.get("interesAbonado", 0)
+        && p.totalAbonadoNuevo == loanA.totalAbonado
+        && p.saldoNuevo == loanA.saldoPendiente
+        && p.numeroPago == loanA.numeroPagos
+        && loanA.ultimoPagoId == pagoId
+        && loanA.ultimoPagoBy == request.auth.uid
+        && loanA.ultimoPagoAt == request.time
+        && existsAfter(cajaPath(natilleraId, pagoId))
+        && caja.tipo == "INGRESO"
+        && caja.fuente == "PAGO_PRESTAMO"
+        && caja.paymentId == pagoId
+        && caja.monto == p.monto
+        && caja.medio == p.metodoPago
+        && caja.referencia == pagoId
+        && caja.registradoPor == request.auth.uid
+        && caja.fechaMovimiento == request.time
+        && caja.creadoAt == request.time;
+    }
+
+    // Regla de UPDATE del préstamo (pago): "b" es el préstamo antes
+    // y "a" el préstamo después. Exige el pago y la caja en el mismo batch.
+    function pagoRegistradoOk(natilleraId, loanId, b, a) {
+      let pagoId = a.ultimoPagoId;
+      let pago = getAfter(pagoPath(natilleraId, loanId, pagoId)).data;
+      let caja = getAfter(cajaPath(natilleraId, pagoId)).data;
+      return existsAfter(pagoPath(natilleraId, loanId, pagoId))
+        && pago.loanId == loanId
+        && pago.natilleraId == natilleraId
+        && pago.monto == a.totalAbonado - b.get("totalAbonado", 0)
+        && pago.totalAbonadoAnterior == b.get("totalAbonado", 0)
+        && pago.totalAbonadoNuevo == a.totalAbonado
+        && pago.saldoAnterior == b.saldoPendiente
+        && pago.saldoNuevo == a.saldoPendiente
+        && pago.capitalAplicado == a.capitalAbonado - b.get("capitalAbonado", 0)
+        && pago.interesAplicado == a.interesAbonado - b.get("interesAbonado", 0)
+        && pago.numeroPago == a.numeroPagos
+        && pago.registradoPor == request.auth.uid
+        && pago.fechaPago == request.time
+        && existsAfter(cajaPath(natilleraId, pagoId))
+        && caja.fuente == "PAGO_PRESTAMO"
+        && caja.tipo == "INGRESO"
+        && caja.paymentId == pagoId
+        && caja.monto == a.totalAbonado - b.get("totalAbonado", 0)
+        && caja.medio == pago.metodoPago
+        && caja.registradoPor == request.auth.uid
+        && caja.fechaMovimiento == request.time
+        && caja.creadoAt == request.time;
+    }
+
+    // Regla de CREATE en caja (ingreso por pago): "c" es el movimiento de caja.
+    function pagoRespaldaCaja(natilleraId, c) {
+      let loanRef = loanPath(natilleraId, c.loanId);
+      let pagoRef = pagoPath(natilleraId, c.loanId, c.paymentId);
+      let loanB = get(loanRef).data;
+      let loanA = getAfter(loanRef).data;
+      let pago = getAfter(pagoRef).data;
+      return exists(loanRef)
+        && loanB.estado in ["DESEMBOLSADO", "PAGO_PARCIAL"]
+        && loanB.responsableUid == c.responsableUid
+        && loanB.responsableNombre == c.responsableNombre
+        && existsAfter(pagoRef)
+        && pago.monto == c.monto
+        && pago.metodoPago == c.medio
+        && pago.tipoPago == c.tipoPago
+        && pago.responsableUid == c.responsableUid
+        && pago.responsableNombre == c.responsableNombre
+        && pago.saldoAnterior == c.saldoAnterior
+        && pago.saldoNuevo == c.saldoNuevo
+        && pago.capitalAplicado == c.capitalAplicado
+        && pago.interesAplicado == c.interesAplicado
+        && pago.nota == c.nota
+        && pago.registradoPor == request.auth.uid
+        && pago.fechaPago == request.time
+        && loanA.ultimoPagoId == c.paymentId
+        && loanA.ultimoPagoBy == request.auth.uid
+        && loanA.ultimoPagoAt == request.time
+        && loanA.saldoPendiente == c.saldoNuevo;
+    }
+
+    // =========================================================
+    // 3. PERFILES DE USUARIOS Y ASOCIADOS
+    // Ruta: users/{uid}
+    // =========================================================
+
+    match /users/{userId} {
+
+      // El usuario puede consultar su propio perfil.
+      // El administrador activo puede consultar perfiles de
+      // su natillera.
+      allow get: if (
+          signedIn()
+          && request.auth.uid == userId
+        ) || (
+          activeAdmin()
+          && resource.data.natilleraId == adminNatilleraId()
+        );
+
+      // La consulta de perfiles por lista se limita
+      // a la natillera del administrador.
+      allow list: if activeAdmin()
+        && resource.data.natilleraId == adminNatilleraId();
+
+      // Solo el administrador activo puede registrar asociados.
+      allow create: if activeAdmin()
+        && request.resource.data.keys().hasAll([
+          "uid",
+          "nombre",
+          "email",
+          "natilleraId",
+          "rol",
+          "activo",
+          "createdAt",
+          "createdBy",
+          "permisos"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "uid",
+          "nombre",
+          "email",
+          "natilleraId",
+          "rol",
+          "activo",
+          "createdAt",
+          "createdBy",
+          "permisos"
+        ])
+        && request.resource.data.uid == userId
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() >= 2
+        && request.resource.data.nombre.size() <= 100
+        && request.resource.data.email is string
+        && request.resource.data.email.size() >= 5
+        && request.resource.data.email.size() <= 254
+        && request.resource.data.natilleraId == adminNatilleraId()
+        && request.resource.data.rol == "ASOCIADO"
+        && request.resource.data.activo == true
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && validPermissions(request.resource.data.permisos);
+
+      // El administrador solo puede cambiar el estado o los permisos
+      // de un asociado. No puede convertirlo en administrador.
+      allow update: if activeAdmin()
+        && resource.data.natilleraId == adminNatilleraId()
+        && resource.data.rol == "ASOCIADO"
+        && request.resource.data.diff(resource.data)
+             .affectedKeys().hasOnly(["activo", "permisos"])
+        && (
+          !request.resource.data.diff(resource.data)
+              .affectedKeys().hasAny(["activo"])
+          || request.resource.data.activo is bool
+        )
+        && (
+          !request.resource.data.diff(resource.data)
+              .affectedKeys().hasAny(["permisos"])
+          || validPermissions(request.resource.data.permisos)
+        );
+
+      allow delete: if false;
+
+      // Bandeja privada de notificaciones del usuario.
+      // El administrador solo puede crear avisos vinculados a una decisión
+      // real de una solicitud de préstamo de su misma natillera.
+      match /notificaciones/{notificationId} {
+        allow get, list: if signedIn() && request.auth.uid == userId;
+
+        allow create: if activeAdmin()
+          && request.resource.data.keys().hasAll([
+            "tipo",
+            "titulo",
+            "mensaje",
+            "natilleraId",
+            "solicitudId",
+            "destinatarioUid",
+            "estadoSolicitud",
+            "montoSolicitado",
+            "nota",
+            "createdAt",
+            "leida"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "tipo",
+            "titulo",
+            "mensaje",
+            "natilleraId",
+            "solicitudId",
+            "destinatarioUid",
+            "estadoSolicitud",
+            "montoSolicitado",
+            "nota",
+            "createdAt",
+            "leida"
+          ])
+          && request.resource.data.tipo == "RESULTADO_SOLICITUD_PRESTAMO"
+          && request.resource.data.titulo is string
+          && request.resource.data.titulo.size() >= 5
+          && request.resource.data.titulo.size() <= 120
+          && request.resource.data.mensaje is string
+          && request.resource.data.mensaje.size() >= 10
+          && request.resource.data.mensaje.size() <= 700
+          && request.resource.data.natilleraId is string
+          && activeAdminFor(request.resource.data.natilleraId)
+          && request.resource.data.solicitudId is string
+          && request.resource.data.destinatarioUid == userId
+          && request.resource.data.estadoSolicitud in ["APROBADA", "RECHAZADA"]
+          && request.resource.data.montoSolicitado is int
+          && request.resource.data.montoSolicitado >= 1
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 500
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.leida == false
+          && existsAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          )
+          && getAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          ).data.natilleraId == request.resource.data.natilleraId
+          && getAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          ).data.responsableUid == userId
+          && getAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          ).data.estado == request.resource.data.estadoSolicitud
+          && getAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          ).data.reviewedBy == request.auth.uid
+          && getAfter(
+            /databases/$(database)/documents/natilleras/$(request.resource.data.natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+          ).data.notaAdministrador == request.resource.data.nota;
+
+        // El destinatario solo puede marcar su propia notificación como leída.
+        allow update: if signedIn()
+          && request.auth.uid == userId
+          && resource.data.destinatarioUid == userId
+          && resource.data.leida == false
+          && request.resource.data.diff(resource.data)
+               .affectedKeys().hasOnly(["leida", "leidaAt"])
+          && request.resource.data.leida == true
+          && request.resource.data.leidaAt == request.time;
+
+        allow delete: if false;
+      }
+    }
+
+    // =========================================================
+    // 4. SOLICITUDES DE REGISTRO DE MENORES
+    // Ruta: natilleras/{natilleraId}/solicitudesMenores/{id}
+    // =========================================================
+
+    match /natilleras/{natilleraId}/solicitudesMenores/{solicitudId} {
+
+      // Un asociado activo solicita el registro de un menor.
+      allow create: if activeAssociateFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "nombre",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "estado",
+          "createdAt"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "nombre",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "estado",
+          "createdAt"
+        ])
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() >= 2
+        && request.resource.data.nombre.size() <= 100
+        && request.resource.data.responsableUid == request.auth.uid
+        && request.resource.data.responsableNombre
+             == get(profilePath(request.auth.uid)).data.nombre
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.estado == "PENDIENTE"
+        && request.resource.data.createdAt == request.time;
+
+      // El asociado consulta sus solicitudes.
+      // El administrador consulta las solicitudes de su natillera.
+      allow get, list: if (
+          activeAssociateFor(natilleraId)
+          && resource.data.responsableUid == request.auth.uid
+          && resource.data.natilleraId == natilleraId
+        ) || activeAdminFor(natilleraId);
+
+      // La aprobación y creación del perfil deben ocurrir en el
+      // mismo batch de Firestore.
+      allow update: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && resource.data.estado == "PENDIENTE"
+        && request.resource.data.diff(resource.data)
+             .affectedKeys().hasOnly([
+               "estado",
+               "reviewedAt",
+               "reviewedBy",
+               "menorId"
+             ])
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time
+        && (
+          (
+            request.resource.data.estado == "APROBADA"
+            && request.resource.data.menorId is string
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.menorId)
+            ).data.solicitudId == solicitudId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.menorId)
+            ).data.responsableUid == resource.data.responsableUid
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.menorId)
+            ).data.natilleraId == natilleraId
+          )
+          ||
+          (
+            request.resource.data.estado == "RECHAZADA"
+            && !request.resource.data.keys()
+                 .hasAny(["menorId"])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 5. CUENTAS DE AHORRO DE MENORES
+    // Ruta: natilleras/{natilleraId}/menores/{menorId}
+    // =========================================================
+
+    match /natilleras/{natilleraId}/menores/{menorId} {
+
+      // Administrador de la natillera o adulto responsable autorizado.
+      allow get, list: if
+          activeAdminFor(natilleraId)
+          || (
+            canViewMinorSavings(natilleraId)
+            && resource.data.responsableUid == request.auth.uid
+            && resource.data.natilleraId == natilleraId
+          );
+
+      // Solo puede crearse el perfil desde una aprobación válida.
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "nombre",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "activo",
+          "createdAt",
+          "createdBy",
+          "solicitudId"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "nombre",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "activo",
+          "createdAt",
+          "createdBy",
+          "solicitudId"
+        ])
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() >= 2
+        && request.resource.data.nombre.size() <= 100
+        && request.resource.data.responsableUid is string
+        && request.resource.data.responsableNombre is string
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.activo == true
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.solicitudId is string
+        && exists(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        )
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.estado == "PENDIENTE"
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.nombre == request.resource.data.nombre
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.responsableUid == request.resource.data.responsableUid
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.responsableNombre == request.resource.data.responsableNombre
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.estado == "APROBADA"
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
+        ).data.menorId == menorId;
+
+      // Solo el administrador puede activar o desactivar la cuenta.
+      allow update: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && request.resource.data.diff(resource.data)
+             .affectedKeys().hasOnly(["activo"])
+        && request.resource.data.activo is bool;
+
+      allow delete: if false;
+    }
+
+    // No se permiten movimientos de menores todavía.
+    // Se habilitarán con el módulo financiero y sus reglas de auditoría.
+    match /natilleras/{natilleraId}/menores/{menorId}/movimientos/{movimientoId} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // 6. SOLICITUDES DE PRÉSTAMO
+    // Ruta: natilleras/{natilleraId}/solicitudesPrestamos/{id}
+    // =========================================================
+
+    match /natilleras/{natilleraId}/solicitudesPrestamos/{solicitudId} {
+
+      // El asociado solicita un préstamo. No puede seleccionar el
+      // responsable, la natillera o el estado final.
+      allow create: if activeAssociateFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "montoSolicitado",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "estado",
+          "createdAt"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "montoSolicitado",
+          "responsableUid",
+          "responsableNombre",
+          "natilleraId",
+          "estado",
+          "createdAt"
+        ])
+        && request.resource.data.montoSolicitado is int
+        && request.resource.data.montoSolicitado >= 1
+        && request.resource.data.montoSolicitado <= 1000000000
+        && request.resource.data.responsableUid == request.auth.uid
+        && request.resource.data.responsableNombre
+             == get(profilePath(request.auth.uid)).data.nombre
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.estado == "PENDIENTE"
+        && request.resource.data.createdAt == request.time;
+
+      // El asociado consulta únicamente sus solicitudes.
+      // El administrador consulta las de la natillera.
+      allow get, list: if (
+          activeAssociateFor(natilleraId)
+          && resource.data.responsableUid == request.auth.uid
+          && resource.data.natilleraId == natilleraId
+        ) || activeAdminFor(natilleraId);
+
+      // El administrador puede poner en revisión, rechazar o aprobar.
+      // Si rechaza, la nota es obligatoria. Si aprueba, la nota es opcional.
+      // La notificación se crea en el mismo batch de la decisión.
+      allow update: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && resource.data.estado in ["PENDIENTE", "EN_REVISION"]
+        && request.resource.data.diff(resource.data)
+             .affectedKeys().hasOnly([
+               "estado",
+               "reviewedAt",
+               "reviewedBy",
+               "loanId",
+               "notaAdministrador"
+             ])
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time
+        && (
+          (
+            request.resource.data.estado == "EN_REVISION"
+            && !request.resource.data.keys().hasAny(["loanId"])
+            && !request.resource.data.diff(resource.data)
+                 .affectedKeys().hasAny(["notaAdministrador"])
+          )
+          ||
+          (
+            request.resource.data.estado == "RECHAZADA"
+            && !request.resource.data.keys().hasAny(["loanId"])
+            && request.resource.data.notaAdministrador is string
+            && request.resource.data.notaAdministrador.size() >= 10
+            && request.resource.data.notaAdministrador.size() <= 500
+          )
+          ||
+          (
+            request.resource.data.estado == "APROBADA"
+            && request.resource.data.loanId is string
+            && request.resource.data.notaAdministrador is string
+            && request.resource.data.notaAdministrador.size() <= 500
+            && existsAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)
+            )
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)
+            ).data.solicitudId == solicitudId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)
+            ).data.responsableUid == resource.data.responsableUid
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)
+            ).data.responsableNombre == resource.data.responsableNombre
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)
+            ).data.natilleraId == natilleraId
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 7. PRÉSTAMOS APROBADOS
+    // Ruta: natilleras/{natilleraId}/prestamos/{loanId}
+    // =========================================================
+
+    match /natilleras/{natilleraId}/prestamos/{loanId} {
+
+      // El administrador ve los préstamos de la natillera.
+      // El asociado solo ve los suyos, con el permiso habilitado.
+      allow get, list: if (
+          activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        ) || (
+          canViewOwnLoans(natilleraId)
+          && resource.data.responsableUid == request.auth.uid
+          && resource.data.natilleraId == natilleraId
+        );
+
+      // Solo se crea el préstamo como parte de la aprobación
+      // de una solicitud existente. Aún no hay desembolso.
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "solicitudId",
+          "natilleraId",
+          "responsableUid",
+          "responsableNombre",
+          "montoSolicitado",
+          "montoAprobado",
+          "tasaInteresMensualBps",
+          "plazoMeses",
+          "interesTotal",
+          "totalAPagar",
+          "cuotaBase",
+          "ultimaCuota",
+          "totalAbonado",
+          "saldoPendiente",
+          "estado",
+          "createdAt",
+          "approvedAt",
+          "approvedBy"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "solicitudId",
+          "natilleraId",
+          "responsableUid",
+          "responsableNombre",
+          "montoSolicitado",
+          "montoAprobado",
+          "tasaInteresMensualBps",
+          "plazoMeses",
+          "interesTotal",
+          "totalAPagar",
+          "cuotaBase",
+          "ultimaCuota",
+          "totalAbonado",
+          "saldoPendiente",
+          "estado",
+          "createdAt",
+          "approvedAt",
+          "approvedBy"
+        ])
+        && request.resource.data.solicitudId is string
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.responsableUid is string
+        && request.resource.data.responsableNombre is string
+        && request.resource.data.montoSolicitado is int
+        && request.resource.data.montoSolicitado >= 1
+        && request.resource.data.montoSolicitado <= 1000000000
+        && request.resource.data.montoAprobado is int
+        && request.resource.data.montoAprobado >= 1
+        && request.resource.data.montoAprobado
+             <= request.resource.data.montoSolicitado
+        && request.resource.data.tasaInteresMensualBps is int
+        && request.resource.data.tasaInteresMensualBps >= 0
+        && request.resource.data.tasaInteresMensualBps <= 1000
+        && request.resource.data.plazoMeses is int
+        && request.resource.data.plazoMeses >= 1
+        && request.resource.data.plazoMeses <= 60
+        && request.resource.data.interesTotal is int
+        && request.resource.data.interesTotal >= 0
+        && request.resource.data.totalAPagar ==
+             request.resource.data.montoAprobado
+             + request.resource.data.interesTotal
+        && request.resource.data.cuotaBase is int
+        && request.resource.data.ultimaCuota is int
+        && request.resource.data.cuotaBase >= 0
+        && request.resource.data.ultimaCuota >= 0
+        && request.resource.data.cuotaBase
+             * (request.resource.data.plazoMeses - 1)
+             + request.resource.data.ultimaCuota
+             == request.resource.data.totalAPagar
+        && request.resource.data.totalAbonado == 0
+        && request.resource.data.saldoPendiente
+             == request.resource.data.totalAPagar
+        && request.resource.data.estado
+             == "APROBADO_PENDIENTE_DESEMBOLSO"
+        && request.resource.data.approvedBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.approvedAt == request.time
+
+        // La solicitud original debe existir y coincidir
+        // con el préstamo que se está creando.
+        && exists(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        )
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.estado in ["PENDIENTE", "EN_REVISION"]
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.natilleraId == natilleraId
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.responsableUid == request.resource.data.responsableUid
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.responsableNombre == request.resource.data.responsableNombre
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.montoSolicitado == request.resource.data.montoSolicitado
+
+        // Después del batch, la solicitud debe quedar aprobada
+        // y enlazar exactamente con este préstamo.
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.estado == "APROBADA"
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesPrestamos/$(request.resource.data.solicitudId)
+        ).data.loanId == loanId;
+
+      // Desembolso inicial: transición atómica con su comprobante.
+      allow update: if (
+        activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && resource.data.estado == "APROBADO_PENDIENTE_DESEMBOLSO"
+        && request.resource.data.estado == "DESEMBOLSADO"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "estado", "desembolsoAt", "desembolsadoBy",
+          "metodoDesembolso", "referenciaDesembolso"
+        ])
+        && request.resource.data.keys().hasAll([
+          "desembolsoAt", "desembolsadoBy", "metodoDesembolso", "referenciaDesembolso"
+        ])
+        && request.resource.data.desembolsoAt == request.time
+        && request.resource.data.desembolsadoBy == request.auth.uid
+        && request.resource.data.metodoDesembolso in ["TRANSFERENCIA", "EFECTIVO", "CONSIGNACION", "OTRO"]
+        && request.resource.data.referenciaDesembolso is string
+        && request.resource.data.referenciaDesembolso.size() <= 100
+        && existsAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        )
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.loanId == loanId
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.natilleraId == natilleraId
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.montoDesembolsado == resource.data.montoAprobado
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.metodoDesembolso == request.resource.data.metodoDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.referencia == request.resource.data.referenciaDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.registradoPor == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)/desembolsos/desembolso_inicial
+        ).data.fechaDesembolso == request.time
+        // El desembolso también debe producir un egreso inmutable de caja.
+        && existsAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.fuente == "DESEMBOLSO_PRESTAMO"
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.tipo == "EGRESO"
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.monto == resource.data.montoAprobado
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.medio == request.resource.data.metodoDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.referencia == request.resource.data.referenciaDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.registradoPor == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.fechaMovimiento == request.time
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.creadoAt == request.time
+      ) || (
+        // Pago: actualizar saldos y crear el historial en la misma transacción.
+        activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && resource.data.estado in ["DESEMBOLSADO", "PAGO_PARCIAL"]
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "estado", "totalAbonado", "saldoPendiente", "capitalAbonado",
+          "interesAbonado", "numeroPagos", "ultimoPagoAt", "ultimoPagoBy", "ultimoPagoId"
+        ])
+        && request.resource.data.keys().hasAll([
+          "totalAbonado", "saldoPendiente", "capitalAbonado", "interesAbonado",
+          "numeroPagos", "ultimoPagoAt", "ultimoPagoBy", "ultimoPagoId"
+        ])
+        && request.resource.data.totalAbonado is int
+        && request.resource.data.saldoPendiente is int
+        && request.resource.data.capitalAbonado is int
+        && request.resource.data.interesAbonado is int
+        && request.resource.data.numeroPagos is int
+        && request.resource.data.totalAbonado > resource.data.get("totalAbonado", 0)
+        && request.resource.data.saldoPendiente >= 0
+        && request.resource.data.saldoPendiente < resource.data.saldoPendiente
+        && request.resource.data.totalAbonado + request.resource.data.saldoPendiente == resource.data.totalAPagar
+        && request.resource.data.capitalAbonado >= resource.data.get("capitalAbonado", 0)
+        && request.resource.data.capitalAbonado <= resource.data.montoAprobado
+        && request.resource.data.interesAbonado >= resource.data.get("interesAbonado", 0)
+        && request.resource.data.interesAbonado <= resource.data.interesTotal
+        && request.resource.data.capitalAbonado + request.resource.data.interesAbonado == request.resource.data.totalAbonado
+        && (resource.data.montoAprobado - request.resource.data.capitalAbonado)
+             + (resource.data.interesTotal - request.resource.data.interesAbonado)
+             == request.resource.data.saldoPendiente
+        && request.resource.data.numeroPagos == resource.data.get("numeroPagos", 0) + 1
+        && ((request.resource.data.saldoPendiente == 0 && request.resource.data.estado == "PAGADO")
+          || (request.resource.data.saldoPendiente > 0 && request.resource.data.estado == "PAGO_PARCIAL"))
+        && request.resource.data.ultimoPagoAt == request.time
+        && request.resource.data.ultimoPagoBy == request.auth.uid
+        && request.resource.data.ultimoPagoId is string
+        && pagoRegistradoOk(natilleraId, loanId, resource.data, request.resource.data)
+      );
+
+      allow delete: if false;
+    }
+
+    // Comprobante inmutable del desembolso inicial. Se crea junto con
+    // la transición del préstamo mediante una operación atómica.
+    match /natilleras/{natilleraId}/prestamos/{loanId}/desembolsos/{desembolsoId} {
+      allow get, list: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId;
+
+      allow create: if activeAdminFor(natilleraId)
+        && desembolsoId == "desembolso_inicial"
+        && request.resource.data.keys().hasAll([
+          "natilleraId",
+          "loanId",
+          "montoDesembolsado",
+          "metodoDesembolso",
+          "referencia",
+          "fechaDesembolso",
+          "registradoPor"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId",
+          "loanId",
+          "montoDesembolsado",
+          "metodoDesembolso",
+          "referencia",
+          "fechaDesembolso",
+          "registradoPor"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.loanId == loanId
+        && request.resource.data.montoDesembolsado is int
+        && request.resource.data.montoDesembolsado > 0
+        && request.resource.data.metodoDesembolso in [
+          "TRANSFERENCIA",
+          "EFECTIVO",
+          "CONSIGNACION",
+          "OTRO"
+        ]
+        && request.resource.data.referencia is string
+        && request.resource.data.referencia.size() <= 100
+        && request.resource.data.fechaDesembolso == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.estado == "APROBADO_PENDIENTE_DESEMBOLSO"
+        && get(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.montoAprobado == request.resource.data.montoDesembolsado
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.estado == "DESEMBOLSADO"
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.desembolsadoBy == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.desembolsoAt == request.time
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.metodoDesembolso == request.resource.data.metodoDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(loanId)
+        ).data.referenciaDesembolso == request.resource.data.referencia
+        && existsAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.monto == request.resource.data.montoDesembolsado
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.medio == request.resource.data.metodoDesembolso
+        && getAfter(
+          /databases/$(database)/documents/natilleras/$(natilleraId)/movimientosCaja/$(loanId)
+        ).data.referencia == request.resource.data.referencia;
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // 8. PAGOS DE PRÉSTAMOS
+    // Cada pago se crea de forma atómica con la actualización del préstamo.
+    // El historial es inmutable desde el cliente.
+    // =========================================================
+
+    match /natilleras/{natilleraId}/prestamos/{loanId}/pagos/{pagoId} {
+      allow get, list: if activeAdminFor(natilleraId)
+        || (canViewOwnLoans(natilleraId)
+          && resource.data.responsableUid == request.auth.uid);
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "loanId", "responsableUid", "responsableNombre",
+          "monto", "tipoPago", "metodoPago", "capitalAplicado", "interesAplicado",
+          "saldoAnterior", "saldoNuevo", "totalAbonadoAnterior", "totalAbonadoNuevo",
+          "nota", "fechaPago", "registradoPor", "numeroPago"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "loanId", "responsableUid", "responsableNombre",
+          "monto", "tipoPago", "metodoPago", "capitalAplicado", "interesAplicado",
+          "saldoAnterior", "saldoNuevo", "totalAbonadoAnterior", "totalAbonadoNuevo",
+          "nota", "fechaPago", "registradoPor", "numeroPago"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.loanId == loanId
+        && request.resource.data.monto is int
+        && request.resource.data.monto > 0
+        && request.resource.data.monto <= 1000000000
+        && request.resource.data.tipoPago in ["CUOTA", "ABONO_CAPITAL", "SOLO_INTERESES"]
+        && request.resource.data.metodoPago in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+        && request.resource.data.capitalAplicado is int
+        && request.resource.data.capitalAplicado >= 0
+        && request.resource.data.interesAplicado is int
+        && request.resource.data.interesAplicado >= 0
+        && request.resource.data.capitalAplicado + request.resource.data.interesAplicado == request.resource.data.monto
+        // Comprueba que la distribución capital/intereses siga la política del tipo de pago.
+        && distribucionPagoValida(
+          request.resource.data,
+          get(loanPath(natilleraId, loanId)).data
+        )
+        && request.resource.data.saldoAnterior is int
+        && request.resource.data.saldoNuevo is int
+        && request.resource.data.totalAbonadoAnterior is int
+        && request.resource.data.totalAbonadoNuevo is int
+        && request.resource.data.saldoNuevo >= 0
+        && request.resource.data.saldoNuevo < request.resource.data.saldoAnterior
+        && request.resource.data.totalAbonadoNuevo > request.resource.data.totalAbonadoAnterior
+        && request.resource.data.monto == request.resource.data.totalAbonadoNuevo - request.resource.data.totalAbonadoAnterior
+        && request.resource.data.nota is string
+        && request.resource.data.nota.size() <= 200
+        && request.resource.data.fechaPago == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+        && request.resource.data.numeroPago is int
+        && pagoCoincideConPrestamoYCaja(natilleraId, loanId, pagoId, request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // 9. MOVIMIENTOS DE AHORRO (solo aportes recibidos en esta etapa)
+    // Cada registro de ahorro debe crear en el mismo batch su ingreso de caja.
+    // =========================================================
+
+    match /natilleras/{natilleraId}/movimientosAhorro/{movimientoAhorroId} {
+      allow get, list: if activeAdminFor(natilleraId)
+        || (
+          activeAssociateFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+          && (
+            (
+              resource.data.titularTipo == "ASOCIADO"
+              && resource.data.titularId == request.auth.uid
+              && (
+                !get(profilePath(request.auth.uid)).data.keys().hasAny(["permisos"])
+                || (
+                  get(profilePath(request.auth.uid)).data.permisos is map
+                  && (
+                    !get(profilePath(request.auth.uid)).data.permisos.keys().hasAny(["miAhorroAcumulado"])
+                    || get(profilePath(request.auth.uid)).data.permisos.miAhorroAcumulado == true
+                  )
+                )
+              )
+            )
+            || (
+              resource.data.titularTipo == "MENOR"
+              && resource.data.responsableUid == request.auth.uid
+              && canViewMinorSavings(natilleraId)
+            )
+          )
+        );
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "titularTipo", "titularId", "titularNombre",
+          "responsableUid", "responsableNombre", "tipo", "monto", "medio",
+          "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+          "cajaMovimientoId"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "titularTipo", "titularId", "titularNombre",
+          "responsableUid", "responsableNombre", "tipo", "monto", "medio",
+          "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+          "cajaMovimientoId"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.titularTipo in ["ASOCIADO", "MENOR"]
+        && request.resource.data.titularId is string
+        && request.resource.data.titularNombre is string
+        && request.resource.data.titularNombre.size() >= 2
+        && request.resource.data.titularNombre.size() <= 100
+        && request.resource.data.responsableUid is string
+        && request.resource.data.responsableNombre is string
+        && request.resource.data.tipo == "APORTE"
+        && request.resource.data.monto is int
+        && request.resource.data.monto >= 1
+        && request.resource.data.monto <= 1000000000
+        && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+        && request.resource.data.referencia is string
+        && request.resource.data.referencia.size() <= 100
+        && request.resource.data.nota is string
+        && request.resource.data.nota.size() <= 300
+        && request.resource.data.fechaMovimiento == request.time
+        && request.resource.data.creadoAt == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+        && request.resource.data.cajaMovimientoId == "ahorro-" + movimientoAhorroId
+        && (
+          (
+            request.resource.data.titularTipo == "ASOCIADO"
+            && request.resource.data.responsableUid == request.resource.data.titularId
+            && request.resource.data.responsableNombre == request.resource.data.titularNombre
+            && exists(profilePath(request.resource.data.titularId))
+            && get(profilePath(request.resource.data.titularId)).data.natilleraId == natilleraId
+            && get(profilePath(request.resource.data.titularId)).data.rol == "ASOCIADO"
+            && get(profilePath(request.resource.data.titularId)).data.activo == true
+            && get(profilePath(request.resource.data.titularId)).data.nombre == request.resource.data.titularNombre
+          )
+          ||
+          (
+            request.resource.data.titularTipo == "MENOR"
+            && exists(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId))
+            && get(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId)).data.natilleraId == natilleraId
+            && get(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId)).data.activo == true
+            && get(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId)).data.nombre == request.resource.data.titularNombre
+            && get(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId)).data.responsableUid == request.resource.data.responsableUid
+            && get(/databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.titularId)).data.responsableNombre == request.resource.data.responsableNombre
+            && exists(profilePath(request.resource.data.responsableUid))
+            && get(profilePath(request.resource.data.responsableUid)).data.natilleraId == natilleraId
+            && get(profilePath(request.resource.data.responsableUid)).data.rol == "ASOCIADO"
+            && get(profilePath(request.resource.data.responsableUid)).data.activo == true
+            && get(profilePath(request.resource.data.responsableUid)).data.nombre == request.resource.data.responsableNombre
+          )
+        )
+        && cajaRespaldaAhorro(natilleraId, movimientoAhorroId, request.resource.data);
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // 9. LIBRO DE CAJA DE LA NATILLERA
+    // Los registros son inmutables. Los movimientos financieros ligados a
+    // préstamos deben formar parte del mismo batch/transacción que el pago.
+    // =========================================================
+
+    // =========================================================
+    // ACTIVIDADES DE LA NATILLERA
+    // Datos descriptivos y resultados financieros están separados para
+    // respetar permisos independientes de actividades/resultados.
+    // =========================================================
+    match /natilleras/{natilleraId}/actividades/{actividadId} {
+      allow get, list: if (
+          activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        ) || (
+          canViewActivitiesFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        );
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "nombre", "descripcion", "fechaActividad", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "nombre", "descripcion", "fechaActividad", "creadoAt", "registradoPor",
+          "tipoActividad", "ventaBoletasId"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() >= 3
+        && request.resource.data.nombre.size() <= 100
+        && request.resource.data.descripcion is string
+        && request.resource.data.descripcion.size() <= 300
+        && request.resource.data.fechaActividad == request.time
+        && request.resource.data.creadoAt == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(actividadId))
+        && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(actividadId)).data.actividadId == actividadId
+        && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(actividadId)).data.registradoPor == request.auth.uid
+        && (
+          !request.resource.data.keys().hasAny(["tipoActividad", "ventaBoletasId"])
+          || (
+            request.resource.data.tipoActividad == "VENTA_BOLETAS"
+            && request.resource.data.ventaBoletasId is string
+            && existsAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId))
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.estado == "CERRADA"
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.actividadId == actividadId
+          )
+        );
+
+      allow update: if false;
+      // Se elimina si no tuvo efecto en caja (neto 0), o si en la misma transacción
+      // se registra el movimiento de reverso de su resultado neto.
+      allow delete: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && (
+          // Actividad manual: neto 0, o con reverso del neto en caja.
+          (
+            resource.data.get("tipoActividad", "") != "VENTA_BOLETAS"
+            && !resource.data.keys().hasAny(["ventaBoletasId"])
+            && (
+              (
+                get(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(actividadId)).data.resultadoNeto == 0
+                && !exists(activityCashMovementPath(natilleraId, actividadId))
+              )
+              || (
+                get(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(actividadId)).data.resultadoNeto != 0
+                && existsAfter(activityReversalCashMovementPath(natilleraId, actividadId))
+              )
+            )
+          )
+          // Actividad de venta de boletas cerrada: se borra con su venta.
+          || (
+            resource.data.get("tipoActividad", "") == "VENTA_BOLETAS"
+            && resource.data.ventaBoletasId is string
+            && closedSaleActivityDeletable(natilleraId, actividadId, resource.data.ventaBoletasId)
+          )
+        );
+    }
+
+    // Resultados privados: solo administrador o asociado con permiso explícito.
+    match /natilleras/{natilleraId}/resultadosActividades/{actividadId} {
+      allow get, list: if (
+          activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        ) || (
+          canViewActivityResultsFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        );
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "actividadId", "ingresos", "gastos", "resultadoNeto",
+          "medio", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "actividadId", "ingresos", "gastos", "resultadoNeto",
+          "medio", "creadoAt", "registradoPor", "tipoRegistro", "ventaBoletasId"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.actividadId == actividadId
+        && request.resource.data.ingresos is int
+        && request.resource.data.ingresos >= 0
+        && request.resource.data.ingresos <= 1000000000
+        && request.resource.data.gastos is int
+        && request.resource.data.gastos >= 0
+        && request.resource.data.gastos <= 1000000000
+        && (
+          request.resource.data.ingresos > 0
+          || request.resource.data.gastos > 0
+          || request.resource.data.tipoRegistro == "CIERRE_BOLETAS"
+        )
+        && request.resource.data.resultadoNeto == request.resource.data.ingresos - request.resource.data.gastos
+        && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+        && request.resource.data.creadoAt == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId))
+        && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId)).data.natilleraId == natilleraId
+        && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId)).data.registradoPor == request.auth.uid
+        && (
+          (
+            request.resource.data.resultadoNeto == 0
+            && !existsAfter(activityCashMovementPath(natilleraId, actividadId))
+          )
+          || (
+            request.resource.data.resultadoNeto > 0
+            && existsAfter(activityCashMovementPath(natilleraId, actividadId))
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.actividadId == actividadId
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.tipo == "INGRESO"
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.monto == request.resource.data.resultadoNeto
+          )
+          || (
+            request.resource.data.resultadoNeto < 0
+            && existsAfter(activityCashMovementPath(natilleraId, actividadId))
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.actividadId == actividadId
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.tipo == "EGRESO"
+            && getAfter(activityCashMovementPath(natilleraId, actividadId)).data.monto == 0 - request.resource.data.resultadoNeto
+          )
+          || (
+            request.resource.data.tipoRegistro == "CIERRE_BOLETAS"
+            && request.resource.data.ventaBoletasId is string
+            && existsAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId))
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.estado == "CERRADA"
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.actividadId == actividadId
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.totalRecaudado == request.resource.data.ingresos
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.gastosCierre == request.resource.data.gastos
+            && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.resultadoNeto == request.resource.data.resultadoNeto
+          )
+        );
+
+      allow update: if false;
+      allow delete: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && (
+          // Resultado de actividad manual.
+          (
+            get(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId)).data.get("tipoActividad", "") != "VENTA_BOLETAS"
+            && !get(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId)).data.keys().hasAny(["ventaBoletasId"])
+            && (
+              (
+                resource.data.resultadoNeto == 0
+                && !exists(activityCashMovementPath(natilleraId, actividadId))
+              )
+              || (
+                resource.data.resultadoNeto != 0
+                && existsAfter(activityReversalCashMovementPath(natilleraId, actividadId))
+              )
+            )
+          )
+          // Resultado de una venta de boletas: solo si su actividad se borra en la misma transacción.
+          || (
+            resource.data.get("ventaBoletasId", "") != ""
+            && !existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(actividadId))
+          )
+        );
+    }
+
+    // =========================================================
+    // VENTAS DE BOLETAS NUMERADAS
+    // El recaudo se registra en caja con cada pago; la ganancia de actividad
+    // se reconoce únicamente al cerrar la venta.
+    // =========================================================
+    match /natilleras/{natilleraId}/ventasBoletas/{ventaId} {
+      allow list: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId;
+
+      // Un asociado activo puede leer una venta concreta (no listarlas): así ve el nombre y el
+      // valor de la venta a la que pertenecen sus boletas.
+      allow get: if resource.data.natilleraId == natilleraId
+        && (activeAdminFor(natilleraId) || activeAssociateFor(natilleraId));
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "nombre", "descripcion", "precioBoleta", "totalBoletas",
+          "boletasAsignadas", "boletasPagadas", "totalRecaudado", "estado",
+          "fechaCreacion", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "nombre", "descripcion", "precioBoleta", "totalBoletas",
+          "boletasAsignadas", "boletasPagadas", "totalRecaudado", "estado",
+          "fechaCreacion", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() >= 3
+        && request.resource.data.nombre.size() <= 100
+        && request.resource.data.descripcion is string
+        && request.resource.data.descripcion.size() <= 300
+        && request.resource.data.precioBoleta is int
+        && request.resource.data.precioBoleta > 0
+        && request.resource.data.precioBoleta <= 1000000000
+        && request.resource.data.totalBoletas is int
+        && request.resource.data.totalBoletas >= 1
+        && request.resource.data.totalBoletas <= 300
+        && request.resource.data.precioBoleta * request.resource.data.totalBoletas <= 1000000000
+        && request.resource.data.boletasAsignadas == 0
+        && request.resource.data.boletasPagadas == 0
+        && request.resource.data.totalRecaudado == 0
+        && request.resource.data.estado == "ABIERTA"
+        && request.resource.data.fechaCreacion == request.time
+        && request.resource.data.creadoAt == request.time
+        && request.resource.data.registradoPor == request.auth.uid;
+
+      allow update: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && resource.data.estado == "ABIERTA"
+        && (
+          // Aumento de contador de boletas asignadas.
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(["boletasAsignadas"])
+            && request.resource.data.boletasAsignadas is int
+            && request.resource.data.boletasAsignadas > resource.data.boletasAsignadas
+            && request.resource.data.boletasAsignadas <= resource.data.totalBoletas
+          )
+          ||
+          // Actualización por pago: contador y recaudo deben coincidir con el pago.
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              "boletasPagadas", "totalRecaudado", "ultimoPagoId"
+            ])
+            && request.resource.data.ultimoPagoId is string
+            && getAfter(ticketPaymentPath(natilleraId, ventaId, request.resource.data.ultimoPagoId)).data.ventaBoletasId == ventaId
+            && request.resource.data.boletasPagadas == resource.data.boletasPagadas + getAfter(ticketPaymentPath(natilleraId, ventaId, request.resource.data.ultimoPagoId)).data.cantidad
+            && request.resource.data.totalRecaudado == resource.data.totalRecaudado + getAfter(ticketPaymentPath(natilleraId, ventaId, request.resource.data.ultimoPagoId)).data.monto
+          )
+          ||
+          // Cierre de venta: crea actividad y resultado de ganancias en el mismo batch.
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              "estado", "gastosCierre", "resultadoNeto", "actividadId", "fechaCierre", "cerradoPor"
+            ])
+            && request.resource.data.estado == "CERRADA"
+            && request.resource.data.gastosCierre is int
+            && request.resource.data.gastosCierre >= 0
+            && request.resource.data.gastosCierre <= 1000000000
+            && request.resource.data.resultadoNeto == resource.data.totalRecaudado - request.resource.data.gastosCierre
+            && request.resource.data.actividadId is string
+            && request.resource.data.fechaCierre == request.time
+            && request.resource.data.cerradoPor == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(request.resource.data.actividadId))
+            && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(request.resource.data.actividadId)).data.ventaBoletasId == ventaId
+            && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId))
+            && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.ventaBoletasId == ventaId
+            && (
+              (request.resource.data.gastosCierre == 0 && !existsAfter(ticketExpenseCashMovementPath(natilleraId, ventaId)))
+              || (
+                request.resource.data.gastosCierre > 0
+                && existsAfter(ticketExpenseCashMovementPath(natilleraId, ventaId))
+                && getAfter(ticketExpenseCashMovementPath(natilleraId, ventaId)).data.monto == request.resource.data.gastosCierre
+                && getAfter(ticketExpenseCashMovementPath(natilleraId, ventaId)).data.tipo == "EGRESO"
+              )
+            )
+          )
+        );
+
+      // Se elimina una venta ABIERTA, o una CERRADA junto con su actividad y resultado
+      // (misma transacción). Si recaudó dinero, la misma transacción debe registrar el
+      // egreso de devolución en caja.
+      allow delete: if activeAdminFor(natilleraId)
+        && resource.data.natilleraId == natilleraId
+        && (
+          (
+            resource.data.estado == "ABIERTA"
+            && !resource.data.keys().hasAny(["actividadId"])
+          )
+          || (
+            resource.data.estado == "CERRADA"
+            && resource.data.actividadId is string
+            && !existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(resource.data.actividadId))
+          )
+        )
+        && ticketSaleRefundOk(natilleraId, ventaId, resource.data);
+
+      match /boletas/{boletaId} {
+        allow get, list: if activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId;
+
+        allow create: if activeAdminFor(natilleraId)
+          && existsAfter(ticketSalePath(natilleraId, ventaId))
+          && getAfter(ticketSalePath(natilleraId, ventaId)).data.estado == "ABIERTA"
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "ventaBoletasId", "numeroBoleta", "estado", "creadoAt"
+          ])
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "ventaBoletasId", "numeroBoleta", "estado", "creadoAt"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.ventaBoletasId == ventaId
+          && request.resource.data.numeroBoleta == boletaId
+          && request.resource.data.estado == "DISPONIBLE"
+          && request.resource.data.creadoAt == request.time;
+
+        allow update: if activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+          && resource.data.ventaBoletasId == ventaId
+          && (
+            // Asignación a asociado activo.
+            (
+              // La venta debe seguir abierta (un solo acceso a la venta).
+              get(ticketSalePath(natilleraId, ventaId)).data.estado == "ABIERTA"
+              && resource.data.estado == "DISPONIBLE"
+              && request.resource.data.estado == "ASIGNADA"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                "estado", "asociadoUid", "asociadoNombre", "asignadaAt", "asignadaPor"
+              ])
+              && request.resource.data.asociadoUid is string
+              && request.resource.data.asociadoNombre is string
+              && request.resource.data.asignadaAt == request.time
+              && request.resource.data.asignadaPor == request.auth.uid
+              && exists(profilePath(request.resource.data.asociadoUid))
+              && get(profilePath(request.resource.data.asociadoUid)).data.rol == "ASOCIADO"
+              && get(profilePath(request.resource.data.asociadoUid)).data.activo == true
+              && get(profilePath(request.resource.data.asociadoUid)).data.natilleraId == natilleraId
+            )
+            ||
+            // Pago de boleta: la transacción incluye el documento de pago.
+            (
+              resource.data.estado == "ASIGNADA"
+              && request.resource.data.estado == "PAGADA"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                "estado", "paymentId", "pagadaAt", "pagadaPor"
+              ])
+              && request.resource.data.paymentId is string
+              && request.resource.data.pagadaAt == request.time
+              && request.resource.data.pagadaPor == request.auth.uid
+              // El pago se crea en la misma transacción y debe listar esta boleta.
+              // La venta ya se valida al crear el pago y al actualizar sus contadores.
+              && getAfter(ticketPaymentPath(natilleraId, ventaId, request.resource.data.paymentId)).data.boletas.hasAny([boletaId])
+            )
+          );
+        // Las boletas se eliminan cuando su venta ya no existe: la venta se borra primero y
+        // sus boletas después, en lotes pequeños (límite de expresiones por solicitud).
+        allow delete: if activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+          && !exists(ticketSalePath(natilleraId, ventaId));
+      }
+
+      match /pagos/{paymentId} {
+        allow get, list: if activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId;
+
+        // Un solo acceso a la venta (get) para validar estado y precio.
+        allow create: if activeAdminFor(natilleraId)
+          && get(ticketSalePath(natilleraId, ventaId)).data.estado == "ABIERTA"
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "ventaBoletasId", "paymentId", "boletas", "cantidad", "monto",
+            "medio", "fechaPago", "registradoPor"
+          ])
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "ventaBoletasId", "paymentId", "boletas", "cantidad", "monto",
+            "medio", "fechaPago", "registradoPor"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.ventaBoletasId == ventaId
+          && request.resource.data.paymentId == paymentId
+          && request.resource.data.boletas is list
+          && request.resource.data.boletas.size() >= 1
+          && request.resource.data.boletas.size() <= 300
+          && request.resource.data.cantidad == request.resource.data.boletas.size()
+          && request.resource.data.monto is int
+          && request.resource.data.monto == get(ticketSalePath(natilleraId, ventaId)).data.precioBoleta * request.resource.data.cantidad
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.fechaPago == request.time
+          && request.resource.data.registradoPor == request.auth.uid;
+
+        allow update: if false;
+
+        // Los pagos se eliminan cuando su venta ya no existe (se borra primero, luego sus pagos).
+        allow delete: if activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+          && !exists(ticketSalePath(natilleraId, ventaId));
+      }
+    }
+
+    match /natilleras/{natilleraId}/movimientosCaja/{movimientoId} {
+      // El administrador puede consultar la caja de su natillera.
+      allow get: if activeAdminFor(natilleraId)
+        || (canViewCashbox(natilleraId)
+          && resource.data.natilleraId == natilleraId);
+
+      allow list: if (
+          activeAdminFor(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        ) || (
+          canViewCashbox(natilleraId)
+          && resource.data.natilleraId == natilleraId
+        );
+
+      // Movimientos manuales: únicamente el administrador. La caja no admite
+      // un saldo inicial manual; comienza en cero con los recaudos reales.
+      allow create: if request.resource.data.get("fuente", "") == "MANUAL"
+        && activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+          "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+          "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.fuente == "MANUAL"
+        && request.resource.data.tipo in ["INGRESO", "EGRESO"]
+        && (
+          (request.resource.data.tipo == "INGRESO"
+            && request.resource.data.categoria in ["OTRO_INGRESO"])
+          || (request.resource.data.tipo == "EGRESO"
+            && request.resource.data.categoria in ["GASTO_ADMINISTRATIVO", "OTRO_EGRESO"])
+        )
+        && request.resource.data.categoria != "SALDO_INICIAL"
+        && movimientoId != "saldo-inicial"
+        && request.resource.data.concepto is string
+        && request.resource.data.concepto.size() >= 3
+        && request.resource.data.concepto.size() <= 120
+        && request.resource.data.monto is int
+        && request.resource.data.monto >= 1
+        && request.resource.data.monto <= 1000000000
+        && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+        && request.resource.data.referencia is string
+        && request.resource.data.referencia.size() <= 100
+        && request.resource.data.nota is string
+        && request.resource.data.nota.size() <= 300
+        && request.resource.data.fechaMovimiento == request.time
+        && request.resource.data.creadoAt == request.time
+        && request.resource.data.registradoPor == request.auth.uid
+
+        // Egreso automático originado por el desembolso de un préstamo.
+        || (
+          request.resource.data.get("fuente", "") == "DESEMBOLSO_PRESTAMO"
+          && activeAdminFor(natilleraId)
+          && movimientoId == request.resource.data.get("loanId", "")
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "loanId", "responsableUid", "responsableNombre"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "loanId", "responsableUid", "responsableNombre"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo == "EGRESO"
+          && request.resource.data.fuente == "DESEMBOLSO_PRESTAMO"
+          && request.resource.data.categoria == "DESEMBOLSO_PRESTAMO"
+          && request.resource.data.loanId is string
+          && request.resource.data.concepto is string
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.referencia is string
+          && request.resource.data.referencia.size() <= 100
+          && request.resource.data.nota == ""
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+          && request.resource.data.responsableUid is string
+          && request.resource.data.responsableNombre is string
+          && exists(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId))
+          && get(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.estado == "APROBADO_PENDIENTE_DESEMBOLSO"
+          && get(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.montoAprobado == request.resource.data.monto
+          && get(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.responsableUid == request.resource.data.responsableUid
+          && get(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.responsableNombre == request.resource.data.responsableNombre
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.estado == "DESEMBOLSADO"
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.desembolsadoBy == request.auth.uid
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.metodoDesembolso == request.resource.data.medio
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)).data.referenciaDesembolso == request.resource.data.referencia
+          && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)/desembolsos/desembolso_inicial)
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/prestamos/$(request.resource.data.loanId)/desembolsos/desembolso_inicial).data.montoDesembolsado == request.resource.data.monto
+        )
+
+        // Ingreso automático originado por un pago del préstamo.
+        || (
+          request.resource.data.get("fuente", "") == "PAGO_PRESTAMO"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "loanId", "paymentId", "responsableUid", "responsableNombre", "tipoPago",
+            "capitalAplicado", "interesAplicado", "saldoAnterior", "saldoNuevo"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "loanId", "paymentId", "responsableUid", "responsableNombre", "tipoPago",
+            "capitalAplicado", "interesAplicado", "saldoAnterior", "saldoNuevo"
+          ])
+          && request.resource.data.loanId is string
+          && request.resource.data.paymentId is string
+          && movimientoId == request.resource.data.paymentId
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo == "INGRESO"
+          && request.resource.data.fuente == "PAGO_PRESTAMO"
+          && request.resource.data.categoria == "PAGO_PRESTAMO"
+          && request.resource.data.concepto is string
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.referencia == request.resource.data.paymentId
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 200
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+          && request.resource.data.tipoPago in ["CUOTA", "ABONO_CAPITAL", "SOLO_INTERESES"]
+          && request.resource.data.capitalAplicado is int
+          && request.resource.data.interesAplicado is int
+          && request.resource.data.capitalAplicado >= 0
+          && request.resource.data.interesAplicado >= 0
+          && request.resource.data.capitalAplicado + request.resource.data.interesAplicado == request.resource.data.monto
+          && request.resource.data.saldoAnterior is int
+          && request.resource.data.saldoNuevo is int
+          && request.resource.data.saldoNuevo >= 0
+          && request.resource.data.saldoNuevo < request.resource.data.saldoAnterior
+          && pagoRespaldaCaja(natilleraId, request.resource.data)
+        )
+
+        // Ingreso de caja originado por un aporte de ahorro. Debe existir
+        // en el mismo batch el movimiento inmutable de ahorro que lo respalda.
+        || (
+          request.resource.data.get("fuente", "") == "AHORRO_ASOCIADO"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ahorroMovimientoId", "titularTipo", "titularId", "titularNombre",
+            "responsableUid", "responsableNombre"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ahorroMovimientoId", "titularTipo", "titularId", "titularNombre",
+            "responsableUid", "responsableNombre"
+          ])
+          && request.resource.data.ahorroMovimientoId is string
+          && movimientoId == "ahorro-" + request.resource.data.ahorroMovimientoId
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo == "INGRESO"
+          && request.resource.data.categoria == "APORTE_AHORRO"
+          && request.resource.data.titularTipo in ["ASOCIADO", "MENOR"]
+          && (
+            (request.resource.data.titularTipo == "ASOCIADO" && request.resource.data.fuente == "AHORRO_ASOCIADO")
+            || (request.resource.data.titularTipo == "MENOR" && request.resource.data.fuente == "AHORRO_MENOR")
+          )
+          && request.resource.data.titularId is string
+          && request.resource.data.titularNombre is string
+          && request.resource.data.responsableUid is string
+          && request.resource.data.responsableNombre is string
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.monto is int
+          && request.resource.data.monto >= 1
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.referencia is string
+          && request.resource.data.referencia.size() <= 100
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+          && ahorroRespaldaCaja(natilleraId, movimientoId, request.resource.data)
+        )
+
+        // Movimiento neto generado por el registro de una actividad.
+        // El documento de actividad y el movimiento se crean en la misma transacción.
+        || (
+          request.resource.data.get("fuente", "") == "ACTIVIDAD"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "actividadId"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "actividadId"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.fuente == "ACTIVIDAD"
+          && request.resource.data.actividadId is string
+          && movimientoId == "actividad-" + request.resource.data.actividadId
+          && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(request.resource.data.actividadId))
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(request.resource.data.actividadId)).data.natilleraId == natilleraId
+          && existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId))
+          && getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.registradoPor == request.auth.uid
+          && request.resource.data.referencia == request.resource.data.actividadId
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+          && (
+            (
+              getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.resultadoNeto > 0
+              && request.resource.data.tipo == "INGRESO"
+              && request.resource.data.categoria == "GANANCIA_ACTIVIDAD"
+              && request.resource.data.monto == getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.resultadoNeto
+            )
+            || (
+              getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.resultadoNeto < 0
+              && request.resource.data.tipo == "EGRESO"
+              && request.resource.data.categoria == "PERDIDA_ACTIVIDAD"
+              && request.resource.data.monto == 0 - getAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId)).data.resultadoNeto
+            )
+          )
+        )
+
+        // Recaudo real de boletas: pago y movimiento de caja se registran juntos.
+        || (
+          request.resource.data.get("fuente", "") == "RECAUDO_BOLETAS"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId", "paymentId"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId", "paymentId"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo == "INGRESO"
+          && request.resource.data.fuente == "RECAUDO_BOLETAS"
+          && request.resource.data.categoria == "RECAUDO_BOLETAS"
+          && request.resource.data.ventaBoletasId is string
+          && request.resource.data.paymentId is string
+          && movimientoId == "boletas-" + request.resource.data.paymentId
+          && getAfter(ticketPaymentPath(natilleraId, request.resource.data.ventaBoletasId, request.resource.data.paymentId)).data.monto == request.resource.data.monto
+          && getAfter(ticketPaymentPath(natilleraId, request.resource.data.ventaBoletasId, request.resource.data.paymentId)).data.medio == request.resource.data.medio
+          && request.resource.data.referencia == request.resource.data.paymentId
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+        )
+
+        // Gasto del premio/cierre de la venta de boletas.
+        || (
+          request.resource.data.get("fuente", "") == "GASTO_VENTA_BOLETAS"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo == "EGRESO"
+          && request.resource.data.fuente == "GASTO_VENTA_BOLETAS"
+          && request.resource.data.categoria == "GASTO_VENTA_BOLETAS"
+          && request.resource.data.ventaBoletasId is string
+          && movimientoId == "boletas-gasto-" + request.resource.data.ventaBoletasId
+          && existsAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId))
+          && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.estado == "CERRADA"
+          && getAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.gastosCierre == request.resource.data.monto
+          && request.resource.data.referencia == request.resource.data.ventaBoletasId
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+        )
+
+        // Reverso del efecto neto en caja de una venta de boletas eliminada (abierta o cerrada).
+        // La venta (y sus boletas y pagos) se borra en la misma transacción.
+        || (
+          request.resource.data.get("fuente", "") == "DEVOLUCION_VENTA_BOLETAS"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "ventaBoletasId"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo in ["EGRESO", "INGRESO"]
+          && request.resource.data.fuente == "DEVOLUCION_VENTA_BOLETAS"
+          && request.resource.data.categoria == "DEVOLUCION_VENTA_BOLETAS"
+          && request.resource.data.ventaBoletasId is string
+          && movimientoId == "boletas-devolucion-" + request.resource.data.ventaBoletasId
+          && request.resource.data.referencia == request.resource.data.ventaBoletasId
+          && !existsAfter(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId))
+          && get(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data.estado in ["ABIERTA", "CERRADA"]
+          && ticketRefundMovementMatches(
+            get(ticketSalePath(natilleraId, request.resource.data.ventaBoletasId)).data,
+            request.resource.data.tipo,
+            request.resource.data.monto
+          )
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+        )
+
+        // Reverso del resultado neto de una actividad eliminada. La actividad y su
+        // resultado se borran en la misma transacción; el monto y el tipo deben
+        // ser exactamente opuestos al movimiento original "actividad-{id}".
+        || (
+          request.resource.data.get("fuente", "") == "REVERSO_ACTIVIDAD"
+          && activeAdminFor(natilleraId)
+          && request.resource.data.keys().hasAll([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "actividadId"
+          ])
+          && request.resource.data.keys().hasOnly([
+            "natilleraId", "tipo", "fuente", "categoria", "concepto", "monto",
+            "medio", "referencia", "nota", "fechaMovimiento", "creadoAt", "registradoPor",
+            "actividadId"
+          ])
+          && request.resource.data.natilleraId == natilleraId
+          && request.resource.data.tipo in ["INGRESO", "EGRESO"]
+          && request.resource.data.fuente == "REVERSO_ACTIVIDAD"
+          && request.resource.data.categoria == "REVERSO_ACTIVIDAD"
+          && request.resource.data.actividadId is string
+          && movimientoId == "reverso-actividad-" + request.resource.data.actividadId
+          && request.resource.data.referencia == request.resource.data.actividadId
+          && !existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/actividades/$(request.resource.data.actividadId))
+          && !existsAfter(/databases/$(database)/documents/natilleras/$(natilleraId)/resultadosActividades/$(request.resource.data.actividadId))
+          && get(activityCashMovementPath(natilleraId, request.resource.data.actividadId)).data.monto == request.resource.data.monto
+          && get(activityCashMovementPath(natilleraId, request.resource.data.actividadId)).data.tipo != request.resource.data.tipo
+          && request.resource.data.monto is int
+          && request.resource.data.monto > 0
+          && request.resource.data.monto <= 1000000000
+          && request.resource.data.medio in ["EFECTIVO", "TRANSFERENCIA", "CONSIGNACION", "OTRO"]
+          && request.resource.data.concepto is string
+          && request.resource.data.concepto.size() >= 3
+          && request.resource.data.concepto.size() <= 120
+          && request.resource.data.nota is string
+          && request.resource.data.nota.size() <= 300
+          && request.resource.data.fechaMovimiento == request.time
+          && request.resource.data.creadoAt == request.time
+          && request.resource.data.registradoPor == request.auth.uid
+        );
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // CONTROL DE CONCURRENCIA DE CAJA
+    // No contiene dinero ni saldo contable: solo serializa operaciones
+    // financieras mediante una revisión monotónica.
+    // =========================================================
+    // Boletas asignadas al propio asociado: consulta por grupo de colección "boletas" filtrada
+    // por asociadoUid. Cada asociado solo puede leer las boletas que llevan su identificador.
+    match /{path=**}/boletas/{boletaId} {
+      allow read: if signedIn()
+        && resource.data.asociadoUid == request.auth.uid;
+    }
+
+    // Documento inexistente que la app lee solo para saber si esta versión de las reglas
+    // está publicada: si la lectura se permite, las reglas "r6" están activas.
+    match /natilleras/{natilleraId}/diagnosticoReglas/{versionId} {
+      allow get: if activeAdminFor(natilleraId) && versionId == "r6";
+      allow list, create, update, delete: if false;
+    }
+
+    match /natilleras/{natilleraId}/controlCaja/{controlId} {
+      allow get: if activeAdminFor(natilleraId);
+      allow list: if false;
+
+      allow create: if activeAdminFor(natilleraId)
+        && controlId == "control"
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "revision", "updatedAt", "updatedBy"
+        ])
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "revision", "updatedAt", "updatedBy"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.revision is int
+        && request.resource.data.revision == 1
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+
+      allow update: if activeAdminFor(natilleraId)
+        && controlId == "control"
+        && request.resource.data.keys().hasOnly([
+          "natilleraId", "revision", "updatedAt", "updatedBy"
+        ])
+        && request.resource.data.keys().hasAll([
+          "natilleraId", "revision", "updatedAt", "updatedBy"
+        ])
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.natilleraId == resource.data.natilleraId
+        && resource.data.revision is int
+        && request.resource.data.revision == resource.data.revision + 1
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 10. MOVIMIENTOS GENERALES (legacy collection, permanece cerrada)
+    // =========================================================
+
+    match /natilleras/{natilleraId}/movimientos/{movimientoId} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // 11. DIAGNÓSTICO TEMPORAL DE FIREBASE
+    // =========================================================
+
+    match /diagnostics/{userId} {
+      allow read: if signedIn()
+        && request.auth.uid == userId;
+
+      allow create, update: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly([
+          "uid",
+          "message",
+          "checkedAt"
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.message is string
+        && request.resource.data.checkedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // 11. BLOQUEO POR DEFECTO
+    // Toda ruta sin una regla explícita permanece cerrada.
+    // =========================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

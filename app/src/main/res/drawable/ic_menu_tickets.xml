@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Boleta con muescas laterales y línea de corte. -->
+    <path android:fillColor="#0B214A" android:pathData="M4 5h16a1 1 0 0 1 1 1v3.2a2.8 2.8 0 0 0 0 5.6V18a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-3.2a2.8 2.8 0 0 0 0-5.6V6a1 1 0 0 1 1-1zm1 2v1.7a4.8 4.8 0 0 1 0 6.6V17h9v-2h2v2h3v-1.7a4.8 4.8 0 0 1 0-6.6V7h-3v2h-2V7H5zm9 4h2v2h-2v-2z" />
+</vector>

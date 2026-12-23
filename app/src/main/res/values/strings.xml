@@ -1,0 +1,64 @@
+<resources>
+    <string name="app_name">Fami Nati</string>
+    <string name="home_eyebrow">AHORRO · COMUNIDAD · CONFIANZA</string>
+    <string name="home_subtitle">La organización de tu natillera, en un solo lugar.</string>
+    <string name="overview_title">Bienvenido a tu natillera</string>
+    <string name="overview_description">En esta etapa conectaremos Firebase y comprobaremos autenticación y lectura/escritura de un documento técnico. Esta prueba no registra movimientos financieros reales.</string>
+    <string name="base_test_initial">Estado: falta realizar la prueba inicial.</string>
+    <string name="base_test_button">Probar que la pantalla funciona</string>
+    <string name="base_test_success">Correcto: Activity, XML y ViewBinding funcionan.</string>
+    <string name="firebase_status_initial">Firebase: falta realizar la prueba de conexión.</string>
+    <string name="firebase_test_button">Probar conexión con Firebase</string>
+    <string name="firebase_test_loading">Probando conexión con Firebase…</string>
+    <string name="next_steps_title">Construiremos paso a paso</string>
+    <string name="step_one">1. Acceso y seguridad</string>
+    <string name="step_one_detail">Inicio de sesión, roles, permisos y conexión segura con Firebase.</string>
+    <string name="step_two">2. Control de la natillera</string>
+    <string name="step_two_detail">Asociados, aportes, actividades, préstamos, gastos e informes.</string>
+    <string name="footer_note">Etapa 2 · Prueba de conexión · No registra movimientos financieros reales</string>
+
+    <string name="cancel">Cancelar</string>
+    <string name="ticket_detail_summary">%1$s\n%2$s por boleta</string>
+    <string name="ticket_detail_stats">Boletas: %1$d · Asignadas: %2$d · Pagadas: %3$d\nRecaudado: %4$s · Pendiente: %5$s\nEstado: %6$s</string>
+    <string name="ticket_sale_closed">Cerrada</string>
+    <string name="ticket_sale_open">Abierta</string>
+    <string name="ticket_detail_net_result">Ganancia neta al cierre: %1$s</string>
+    <string name="ticket_detail_ticket_item">Boleta %1$s\n%2$s · %3$s</string>
+    <string name="ticket_unassigned">Sin asignar</string>
+    <string name="ticket_deselect_all_pending">Desmarcar todas las pendientes</string>
+    <string name="ticket_select_all_pending">Seleccionar todas las pendientes</string>
+    <string name="ticket_associate_dropdown_item">%1$s (%2$s)</string>
+    <string name="ticket_quantity_hint">Cantidad de boletas</string>
+    <string name="ticket_default_quantity">5</string>
+    <string name="ticket_selected_payment_summary">Boletas seleccionadas: %1$d\nTotal a recibir: %2$s</string>
+    <string name="ticket_payment_method_hint">Medio de pago</string>
+    <string name="ticket_method_cash">Efectivo</string>
+    <string name="ticket_close_sale_description">Recaudado: %1$s\nAl cerrar se registrará la ganancia en Actividades. El recaudo ya ingresó a caja con cada pago.</string>
+    <string name="ticket_close_expenses_hint">Gastos de la venta / premio (COP)</string>
+    <string name="ticket_default_expenses">0</string>
+    <string name="ticket_expense_method_hint">Medio para gastos</string>
+    <string name="ticket_select_associate_hint">Selecciona asociado</string>
+    <string name="ticket_register_payment_title">Registrar pago de boletas</string>
+    <string name="ticket_register_payment">Registrar pago</string>
+    <string name="ticket_close_sale_title">Finalizar venta de boletas</string>
+    <string name="ticket_close_sale_action">Finalizar</string>
+    <string-array name="ticket_payment_methods">
+        <item>Efectivo</item>
+        <item>Transferencia</item>
+        <item>Consignación</item>
+        <item>Otro</item>
+    </string-array>
+
+    <string name="ticket_sale_card_details">%1$s por boleta · %2$d boletas\nAsignadas: %3$d · Pagadas: %4$d\nRecaudado: %5$s\nEstado: %6$s</string>
+    <string name="ticket_sale_card_net">Ganancia neta: %1$s</string>
+    <string name="ticket_sale_name_hint">Nombre de la venta</string>
+    <string name="ticket_sale_description_hint">Descripción / premio (opcional)</string>
+    <string name="ticket_sale_price_hint">Valor por boleta (COP)</string>
+    <string name="ticket_default_price">20000</string>
+    <string name="ticket_sale_count_hint">Cantidad de boletas (máximo 300)</string>
+    <string name="ticket_default_count">100</string>
+    <string name="ticket_create_sale_title">Crear venta de boletas</string>
+    <string name="ticket_create_sale_action">Crear</string>
+    <string name="ticket_status_available">Disponible</string>
+    <string name="ticket_status_assigned">Asignada · pendiente de pago</string>
+</resources>

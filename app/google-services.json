@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "672277643618",
+    "project_id": "fami-nati",
+    "storage_bucket": "fami-nati.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:672277643618:android:7a9df1d4554532df00ac3b",
+        "android_client_info": {
+          "package_name": "com.faminati.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAOAraDPN5R4ororhdY_3zz0jfimjTlG1I"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

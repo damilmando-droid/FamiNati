@@ -1,0 +1,21 @@
+<resources>
+    <color name="fn_navy">#071D49</color>
+    <color name="fn_navy_dark">#04132F</color>
+    <color name="fn_teal">#25BFA5</color>
+    <color name="fn_teal_dark">#087F73</color>
+    <color name="fn_mint">#8AE6D0</color>
+    <color name="fn_background">#F4F7FC</color>
+    <color name="fn_text">#17243B</color>
+    <color name="fn_text_secondary">#63718A</color>
+    <color name="fn_white_muted">#DCE5F5</color>
+    <color name="fn_border">#DFE6F0</color>
+    <color name="fn_field_background">#F8FAFD</color>
+    <color name="fn_success">#8AE6D0</color>
+    <color name="fn_error">#FFB4AB</color>
+    <!-- Rojo intenso para acciones destructivas sobre fondo claro (eliminar, rechazar). -->
+    <color name="fn_danger">#D32F2F</color>
+    <!-- Fondo suave del ícono en diálogos de advertencia -->
+    <color name="fn_danger_soft">#FDECEA</color>
+    <color name="white">#FFFFFF</color>
+    <color name="black">#000000</color>
+</resources>

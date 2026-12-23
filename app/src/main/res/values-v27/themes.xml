@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+<!-- La interfaz de Fami Nati es clara: se fija el tema Light para que los diálogos, campos
+         y menús no cambien a oscuro cuando el celular está en modo oscuro (los botones azul marino
+         quedaban invisibles sobre el fondo oscuro). -->
+    <style name="Theme.FamiNati" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">@color/fn_navy</item>
+        <item name="colorOnPrimary">@color/white</item>
+        <item name="colorSecondary">@color/fn_teal</item>
+        <item name="android:fontFamily">sans</item>
+        <!-- Evita que el "modo oscuro" forzado de algunos celulares invierta los colores
+             de la app (botones y textos de los diálogos dejaban de verse). -->
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:statusBarColor">@color/fn_navy_dark</item>
+        <item name="android:navigationBarColor">@color/fn_background</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/fn_background</item>
+        <!-- Todos los AlertDialog de la app usan el estilo moderno de dialog_styles.xml -->
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.FamiNati.MaterialAlertDialog</item>
+    </style>
+</resources>

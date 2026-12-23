@@ -1,0 +1,8 @@
+<resources>
+
+    <style name="FamiNatiLogoShape">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">24dp</item>
+    </style>
+
+</resources>
