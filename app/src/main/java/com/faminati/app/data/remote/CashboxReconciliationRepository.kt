@@ -985,8 +985,20 @@ class CashboxReconciliationRepository(
         // 5. ACTIVIDADES: comparar ficha pública, resultado privado y caja.
         // ---------------------------------------------------------
         val activitiesById = activityDocs.associateBy { it.id }
-        val resultsByActivityId = activityResultDocs.associateBy {
+        val resultsGroupedByActivityId = activityResultDocs.groupBy {
             it.getString("actividadId") ?: it.id
+        }
+        // No se usa associateBy directamente: ocultaría silenciosamente resultados duplicados.
+        resultsGroupedByActivityId
+            .filterValues { it.size > 1 }
+            .forEach { (activityId, duplicatedResults) ->
+                issue(
+                    "Actividad $activityId: existen ${duplicatedResults.size} " +
+                        "documentos de resultados vinculados a la misma actividad."
+                )
+            }
+        val resultsByActivityId = resultsGroupedByActivityId.mapValues { (_, docs) ->
+            docs.first()
         }
         val activityCashMovements = cashDocs.filter {
             it.getString("fuente") == SOURCE_ACTIVITY
@@ -1102,6 +1114,159 @@ class CashboxReconciliationRepository(
                 movementsWithoutOrigin++
                 issue("Movimiento ${cashMovement.id}: no se encontró la actividad o sus resultados.")
             }
+        }
+
+        // ---------------------------------------------------------
+        // 6. VENTAS DE BOLETAS ELIMINADAS: comprobar recaudos, gastos y reverso.
+        //
+        // Al eliminar una venta, sus documentos de origen se borran, pero los
+        // movimientos del libro de caja permanecen. El movimiento de devolución
+        // compensa el efecto neto (recaudos - gastos) sin borrar el historial.
+        // ---------------------------------------------------------
+        val ticketPaymentSource = TicketSalesRepository.SOURCE_TICKET_PAYMENT
+        val ticketExpenseSource = TicketSalesRepository.SOURCE_TICKET_EXPENSE
+        val ticketRefundSource = TicketSalesRepository.SOURCE_TICKET_REFUND
+
+        val ticketCashBySale = cashDocs
+            .filter {
+                it.getString("fuente") in setOf(
+                    ticketPaymentSource,
+                    ticketExpenseSource,
+                    ticketRefundSource
+                )
+            }
+            .groupBy { it.getString("ventaBoletasId").orEmpty() }
+
+        ticketCashBySale.forEach { (saleId, movements) ->
+            if (saleId.isBlank()) {
+                movements.forEach { movement ->
+                    issue(
+                        "Caja ${movement.id}: movimiento de venta de boletas " +
+                            "sin ventaBoletasId."
+                    )
+                    movementsWithoutOrigin++
+                }
+                return@forEach
+            }
+
+            val paymentsForSale = movements.filter {
+                it.getString("fuente") == ticketPaymentSource
+            }
+            val expensesForSale = movements.filter {
+                it.getString("fuente") == ticketExpenseSource
+            }
+            val refundsForSale = movements.filter {
+                it.getString("fuente") == ticketRefundSource
+            }
+
+            // Si la actividad/resultados todavía existen, la venta cerrada se
+            // verifica en el bloque de actividades. No debe tener reverso de borrado.
+            val linkedResult = activityResultDocs.any {
+                it.getString("ventaBoletasId") == saleId
+            }
+
+            if (linkedResult) {
+                if (refundsForSale.isNotEmpty()) {
+                    issue(
+                        "Venta de boletas $saleId: tiene ${refundsForSale.size} " +
+                            "movimientos de devolución, pero conserva su resultado de actividad."
+                    )
+                }
+                return@forEach
+            }
+
+            val malformed = (paymentsForSale + expensesForSale + refundsForSale).filter { movement ->
+                val amount = movement.getLong("monto")
+                amount == null || amount <= 0L ||
+                    movement.getString("natilleraId") != natilleraId
+            }
+            malformed.forEach { movement ->
+                issue(
+                    "Caja ${movement.id}: movimiento de venta $saleId con " +
+                        "natilleraId incorrecto o monto ausente/no positivo."
+                )
+            }
+
+            paymentsForSale.forEach { movement ->
+                if (
+                    movement.getString("tipo") != TYPE_INCOME ||
+                    movement.getString("categoria") != TicketSalesRepository.CATEGORY_TICKET_PAYMENT
+                ) {
+                    issue(
+                        "Caja ${movement.id}: el recaudo de boletas debe ser " +
+                            "INGRESO y usar la categoría de recaudo."
+                    )
+                }
+            }
+            expensesForSale.forEach { movement ->
+                if (
+                    movement.getString("tipo") != TYPE_EXPENSE ||
+                    movement.getString("categoria") != TicketSalesRepository.CATEGORY_TICKET_EXPENSE
+                ) {
+                    issue(
+                        "Caja ${movement.id}: el gasto de boletas debe ser " +
+                            "EGRESO y usar la categoría de gastos."
+                    )
+                }
+            }
+
+            val collected = paymentsForSale.fold(0L) { total, movement ->
+                Math.addExact(total, movement.getLong("monto") ?: 0L)
+            }
+            val spent = expensesForSale.fold(0L) { total, movement ->
+                Math.addExact(total, movement.getLong("monto") ?: 0L)
+            }
+            val netEffect = Math.subtractExact(collected, spent)
+
+            if (refundsForSale.size > 1) {
+                issue(
+                    "Venta de boletas $saleId: existen ${refundsForSale.size} " +
+                        "devoluciones; solo debe existir una compensación."
+                )
+            }
+
+            val refund = refundsForSale.singleOrNull()
+            if (netEffect == 0L) {
+                if (refund != null) {
+                    issue(
+                        "Venta de boletas $saleId: el efecto neto es cero, " +
+                            "pero existe un movimiento de devolución."
+                    )
+                }
+            } else if (refund == null) {
+                issue(
+                    "Venta de boletas $saleId: falta el movimiento de devolución " +
+                        "por ${kotlin.math.abs(netEffect)}."
+                )
+            } else {
+                val expectedRefundType = if (netEffect > 0L) TYPE_EXPENSE else TYPE_INCOME
+                val expectedRefundAmount = kotlin.math.abs(netEffect)
+                if (
+                    refund.getString("tipo") != expectedRefundType ||
+                    refund.getString("categoria") != ticketRefundSource ||
+                    refund.getLong("monto") != expectedRefundAmount ||
+                    refund.getString("referencia") != saleId
+                ) {
+                    issue(
+                        "Venta de boletas $saleId: la devolución no compensa " +
+                            "correctamente el efecto neto de recaudos y gastos."
+                    )
+                } else {
+                    originsVerified++
+                }
+            }
+        }
+
+        // Detectar devoluciones que no tienen recaudos ni gastos asociados.
+        cashDocs.filter {
+            it.getString("fuente") == ticketRefundSource &&
+                it.getString("ventaBoletasId").isNullOrBlank()
+        }.forEach { movement ->
+            issue(
+                "Caja ${movement.id}: devolución de venta de boletas " +
+                    "sin ventaBoletasId."
+            )
+            movementsWithoutOrigin++
         }
 
         val saldoContable = Math.subtractExact(
