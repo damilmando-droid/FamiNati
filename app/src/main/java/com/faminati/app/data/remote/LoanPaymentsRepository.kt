@@ -16,9 +16,9 @@ class LoanPaymentsRepository(
 ) {
 
     companion object {
-        const val TYPE_INSTALLMENT = "CUOTA"
-        const val TYPE_CAPITAL = "ABONO_CAPITAL"
-        const val TYPE_INTEREST = "SOLO_INTERESES"
+        const val TYPE_INSTALLMENT = LoanPaymentCalculator.TYPE_INSTALLMENT
+        const val TYPE_CAPITAL = LoanPaymentCalculator.TYPE_CAPITAL
+        const val TYPE_INTEREST = LoanPaymentCalculator.TYPE_INTEREST
 
         const val STATUS_PENDING_DISBURSEMENT = "APROBADO_PENDIENTE_DESEMBOLSO"
         const val STATUS_DISBURSED = "DESEMBOLSADO"
@@ -288,39 +288,15 @@ class LoanPaymentsRepository(
                             )
                         }
 
-                        val remainingInterest = interest - interestPaid
-                        val remainingCapital = principal - capitalPaid
-                        val interestApplied: Long
-                        val capitalApplied: Long
-
-                        when (paymentType) {
-                            TYPE_INSTALLMENT -> {
-                                interestApplied = minOf(amount, remainingInterest)
-                                capitalApplied = amount - interestApplied
-                            }
-
-                            TYPE_CAPITAL -> {
-                                if (amount > remainingCapital) {
-                                    throw IllegalArgumentException(
-                                        "El abono supera el capital que falta por pagar: ${remainingCapital} COP."
-                                    )
-                                }
-                                interestApplied = 0L
-                                capitalApplied = amount
-                            }
-
-                            TYPE_INTEREST -> {
-                                if (amount > remainingInterest) {
-                                    throw IllegalArgumentException(
-                                        "El pago supera los intereses pendientes: ${remainingInterest} COP."
-                                    )
-                                }
-                                interestApplied = amount
-                                capitalApplied = 0L
-                            }
-
-                            else -> throw IllegalArgumentException("Tipo de pago no válido.")
-                        }
+                        val allocation = LoanPaymentCalculator.calculate(
+                            amount = amount,
+                            paymentType = paymentType,
+                            remainingCapital = principal - capitalPaid,
+                            remainingInterest = interest - interestPaid,
+                            currentBalance = balance
+                        )
+                        val capitalApplied = allocation.capitalApplied
+                        val interestApplied = allocation.interestApplied
 
                         val newCapitalPaid = capitalPaid + capitalApplied
                         val newInterestPaid = interestPaid + interestApplied

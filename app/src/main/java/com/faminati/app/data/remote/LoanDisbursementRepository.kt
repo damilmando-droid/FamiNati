@@ -164,6 +164,7 @@ class LoanDisbursementRepository(
                             firestore.runTransaction { transaction ->
                                 // Todas las lecturas transaccionales van antes de escribir.
                                 val current = transaction.get(loanRef)
+                                val existingDisbursement = transaction.get(disbursementRef)
                                 val existingCashMovement = transaction.get(cashMovementRef)
                                 val controlCurrent = transaction.get(controlRef)
                                 val currentRevision = controlCurrent.getLong("revision") ?: 0L
@@ -177,35 +178,30 @@ class LoanDisbursementRepository(
 
                                 if (
                                     !current.exists() ||
-                                    current.getString("natilleraId") != natilleraId ||
-                                    current.getString("estado") != STATUS_PENDING
+                                    current.getString("natilleraId") != natilleraId
                                 ) {
                                     throw IllegalStateException(
-                                        "Este préstamo ya fue procesado o no pertenece " +
-                                            "a esta natillera. Actualiza la pantalla."
+                                        "El préstamo no existe o no pertenece a esta natillera."
                                     )
                                 }
 
                                 val currentAmount = current.getLong("montoAprobado")
-                                if (
-                                    currentAmount == null ||
-                                    currentAmount <= 0L ||
-                                    currentAmount != loan.montoAprobado
-                                ) {
-                                    throw IllegalStateException(
-                                        "El monto aprobado cambió o no es válido. " +
-                                            "Actualiza la pantalla antes de continuar."
+                                LoanDisbursementValidator.validatePendingDisbursement(
+                                    currentStatus = current.getString("estado"),
+                                    pendingStatus = STATUS_PENDING,
+                                    approvedAmount = currentAmount,
+                                    expectedAmount = loan.montoAprobado,
+                                    hasDisbursementRecord = existingDisbursement.exists(),
+                                    hasCashMovement = existingCashMovement.exists() ||
+                                        cashSnapshot.documents.any { it.id == loan.id }
+                                )
+                                // La validación anterior garantiza que no sea nulo ni inválido.
+                                // Kotlin no conserva esa garantía entre llamadas a funciones,
+                                // por eso obtenemos aquí un Long no nullable para los registros.
+                                val validatedAmount = currentAmount
+                                    ?: throw IllegalStateException(
+                                        "El monto aprobado del préstamo no es válido."
                                     )
-                                }
-
-                                if (existingCashMovement.exists() ||
-                                    cashSnapshot.documents.any { it.id == loan.id }
-                                ) {
-                                    throw IllegalStateException(
-                                        "Ya existe un movimiento de caja para este préstamo. " +
-                                            "Revisa la conciliación antes de continuar."
-                                    )
-                                }
 
                                 val responsibleUid =
                                     current.getString("responsableUid")
@@ -341,15 +337,10 @@ class LoanDisbursementRepository(
                                     totalEgresos
                                 )
 
-                                if (availableBalance < currentAmount) {
-                                    throw IllegalStateException(
-                                        "Fondos insuficientes para desembolsar este préstamo.\n\n" +
-                                            "Disponible en caja: $availableBalance COP\n" +
-                                            "Desembolso solicitado: $currentAmount COP\n" +
-                                            "Faltante: ${currentAmount - availableBalance} COP.\n\n" +
-                                            "El préstamo permanece pendiente de desembolso."
-                                    )
-                                }
+                                LoanDisbursementValidator.validateAvailableFunds(
+                                    availableBalance = availableBalance,
+                                    requestedAmount = validatedAmount
+                                )
 
                                 val updateLoan = mapOf<String, Any>(
                                     "estado" to STATUS_DISBURSED,
@@ -362,7 +353,7 @@ class LoanDisbursementRepository(
                                 val auditRecord = hashMapOf<String, Any>(
                                     "natilleraId" to natilleraId,
                                     "loanId" to loan.id,
-                                    "montoDesembolsado" to currentAmount,
+                                    "montoDesembolsado" to validatedAmount,
                                     "metodoDesembolso" to method,
                                     "referencia" to reference,
                                     "fechaDesembolso" to FieldValue.serverTimestamp(),
@@ -375,7 +366,7 @@ class LoanDisbursementRepository(
                                     "fuente" to CashMovement.SOURCE_LOAN_DISBURSEMENT,
                                     "categoria" to CashMovement.CATEGORY_LOAN_DISBURSEMENT,
                                     "concepto" to "Desembolso de préstamo · $responsibleName",
-                                    "monto" to currentAmount,
+                                    "monto" to validatedAmount,
                                     "medio" to method,
                                     "referencia" to reference,
                                     "nota" to "",
