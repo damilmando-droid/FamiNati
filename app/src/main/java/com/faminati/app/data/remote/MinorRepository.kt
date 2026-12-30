@@ -6,6 +6,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.DocumentSnapshot
 
 /**
  * Gestiona solicitudes y perfiles de menores.
@@ -246,8 +247,10 @@ class MinorRepository(
     }
 
     /**
-     * Crea el perfil y aprueba la solicitud dentro del mismo batch.
-     * Las reglas validan la relación entre ambos documentos.
+     * Aprueba una solicitud creando el perfil del menor y actualizando
+     * el índice familiar del asociado dentro de una única transacción.
+     * Todas las lecturas se realizan antes de las escrituras para evitar
+     * índices desincronizados cuando hay aprobaciones simultáneas.
      */
     fun approveRequest(
         natilleraId: String,
@@ -261,62 +264,129 @@ class MinorRepository(
             return
         }
 
-        if (request.estado != "PENDIENTE") {
+        if (natilleraId.isBlank() || request.id.isBlank() ||
+            request.responsableUid.isBlank() || request.estado != "PENDIENTE"
+        ) {
             onResult(
                 Result.failure(
-                    IllegalStateException("La solicitud ya fue procesada.")
+                    IllegalArgumentException("La solicitud de menor no es válida o ya fue procesada.")
                 )
             )
             return
         }
 
-        val requestRef = requestCollection(natilleraId)
-            .document(request.id)
-
+        val requestRef = requestCollection(natilleraId).document(request.id)
+        val responsibleRef = firestore.collection("users")
+            .document(request.responsableUid)
         val minorRef = minorCollection(natilleraId).document()
 
-        val minorData = hashMapOf<String, Any>(
-            "nombre" to request.nombre,
-            "responsableUid" to request.responsableUid,
-            "responsableNombre" to request.responsableNombre,
-            "natilleraId" to natilleraId,
-            "activo" to true,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "createdBy" to adminUid,
-            "solicitudId" to request.id
-        )
+        firestore.runTransaction { transaction ->
+            // Firestore exige completar todas las lecturas antes de escribir.
+            val requestSnapshot = transaction.get(requestRef)
+            val responsibleSnapshot = transaction.get(responsibleRef)
 
-        val batch = firestore.batch()
+            validateApprovalRequest(requestSnapshot, request, natilleraId)
+            validateResponsibleProfile(responsibleSnapshot, request.responsableUid, natilleraId)
 
-        batch.set(minorRef, minorData)
-
-        batch.update(
-            requestRef,
-            mapOf(
-                "estado" to "APROBADA",
-                "reviewedAt" to FieldValue.serverTimestamp(),
-                "reviewedBy" to adminUid,
-                "menorId" to minorRef.id
-            )
-        )
-
-        batch.commit()
-            .addOnSuccessListener {
-                onResult(
-                    Result.success(
-                        MinorAccount(
-                            id = minorRef.id,
-                            nombre = request.nombre,
-                            responsableUid = request.responsableUid,
-                            responsableNombre = request.responsableNombre,
-                            activo = true
-                        )
-                    )
+            val rawMinorIds = responsibleSnapshot.get("menoresIds") as? List<*>
+                ?: emptyList<Any>()
+            if (rawMinorIds.any { it !is String || it.isBlank() }) {
+                throw IllegalStateException(
+                    "El índice familiar del asociado contiene identificadores inválidos."
                 )
             }
-            .addOnFailureListener { exception ->
-                onResult(Result.failure(friendlyError(exception)))
+
+            val currentMinorIds = rawMinorIds.filterIsInstance<String>()
+            if (currentMinorIds.contains(minorRef.id)) {
+                throw IllegalStateException("El identificador del menor ya existe.")
             }
+            val updatedMinorIds = currentMinorIds + minorRef.id
+
+            val minorData = hashMapOf<String, Any>(
+                "nombre" to request.nombre,
+                "responsableUid" to request.responsableUid,
+                "responsableNombre" to request.responsableNombre,
+                "natilleraId" to natilleraId,
+                "activo" to true,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "createdBy" to adminUid,
+                "solicitudId" to request.id
+            )
+
+            transaction.set(minorRef, minorData)
+            transaction.update(
+                requestRef,
+                mapOf(
+                    "estado" to "APROBADA",
+                    "reviewedAt" to FieldValue.serverTimestamp(),
+                    "reviewedBy" to adminUid,
+                    "menorId" to minorRef.id
+                )
+            )
+            transaction.update(
+                responsibleRef,
+                mapOf(
+                    "menoresIds" to updatedMinorIds,
+                    // Campo de control para que las reglas puedan vincular
+                    // el único ID agregado con el menor creado en esta transacción.
+                    "ultimoMenorId" to minorRef.id,
+                    "ultimaSolicitudMenorId" to request.id
+                )
+            )
+
+            minorRef.id
+        }.addOnSuccessListener { minorId ->
+            onResult(
+                Result.success(
+                    MinorAccount(
+                        id = minorId,
+                        nombre = request.nombre,
+                        responsableUid = request.responsableUid,
+                        responsableNombre = request.responsableNombre,
+                        activo = true
+                    )
+                )
+            )
+        }.addOnFailureListener { exception ->
+            onResult(Result.failure(friendlyError(exception)))
+        }
+    }
+
+    /** Comprueba que la solicitud almacenada siga pendiente y coincida con la seleccionada. */
+    private fun validateApprovalRequest(
+        snapshot: DocumentSnapshot,
+        requested: MinorRegistrationRequest,
+        natilleraId: String
+    ) {
+        if (!snapshot.exists() ||
+            snapshot.getString("estado") != "PENDIENTE" ||
+            snapshot.getString("natilleraId") != natilleraId ||
+            snapshot.getString("responsableUid") != requested.responsableUid ||
+            snapshot.getString("nombre") != requested.nombre
+        ) {
+            throw IllegalStateException(
+                "La solicitud cambió o ya fue procesada. Actualiza la lista e inténtalo nuevamente."
+            )
+        }
+    }
+
+    /** Impide vincular menores a perfiles inactivos, ajenos o que no sean asociados. */
+    private fun validateResponsibleProfile(
+        snapshot: DocumentSnapshot,
+        responsibleUid: String,
+        natilleraId: String
+    ) {
+        if (!snapshot.exists() ||
+            snapshot.id != responsibleUid ||
+            snapshot.getBoolean("activo") != true ||
+            snapshot.getString("rol") != "ASOCIADO" ||
+            snapshot.getString("natilleraId") != natilleraId ||
+            snapshot.getString("nombre").isNullOrBlank()
+        ) {
+            throw IllegalStateException(
+                "El responsable no tiene un perfil activo de asociado en esta natillera."
+            )
+        }
     }
 
     fun rejectRequest(

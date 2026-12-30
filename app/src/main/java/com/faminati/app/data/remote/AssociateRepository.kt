@@ -232,7 +232,9 @@ class AssociateRepository(
                 "activo" to true,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "createdBy" to adminUid,
-                "permisos" to AssociatePermissionCatalog.defaults()
+                "permisos" to AssociatePermissionCatalog.defaults(),
+                // Índice familiar; se completa al aprobar menores a cargo.
+                "menoresIds" to emptyList<String>()
             )
 
             // Se usa Firestore con la sesión principal del administrador.

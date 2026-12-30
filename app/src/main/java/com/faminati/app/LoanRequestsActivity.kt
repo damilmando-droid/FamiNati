@@ -631,8 +631,8 @@ class LoanRequestsActivity : AppCompatActivity() {
             activity = this,
             title = "Aprobar préstamo",
             message = "Define el capital aprobado, la tasa mensual y el plazo. " +
-                "Revisa el resumen antes de confirmar." + supportBreakdown + supportWarning +
-                "\nLa disponibilidad de caja se valida por separado al realizar el desembolso.",
+                "Revisa el resumen antes de confirmar. La aprobación requiere que la caja tenga " +
+                "fondos suficientes para el capital aprobado." + supportBreakdown + supportWarning,
             content = dialogBinding.root,
             buttonText = "Revisar aprobación",
             cancelText = "Cancelar",
@@ -712,7 +712,8 @@ class LoanRequestsActivity : AppCompatActivity() {
                         "Plazo: $termMonths meses\n" +
                         "Tasa mensual: ${ratePercent.stripTrailingZeros().toPlainString()} %" +
                         exceptionMessage +
-                        "\n\nEl desembolso solo podrá realizarse si la caja tiene saldo suficiente.",
+                        "\n\nSe comprobará el saldo actual de caja antes de aprobar. " +
+                        "También se volverá a validar al realizar el desembolso.",
                     confirmText = if (approvalIsException) "Aprobar como excepción" else "Aprobar préstamo",
                     cancelText = "Volver",
                     kind = if (approvalIsException) FamiNatiDialogs.Kind.WARNING

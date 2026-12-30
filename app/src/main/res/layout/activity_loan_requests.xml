@@ -13,11 +13,16 @@
     <com.google.android.material.button.MaterialButton
         android:id="@+id/btnBack"
         style="@style/Widget.Material3.Button.TextButton"
-        android:layout_width="wrap_content"
+        android:layout_width="48dp"
         android:layout_height="46dp"
-        android:text="‹  Volver"
-        android:textAllCaps="false"
-        android:textColor="@color/fn_navy" />
+        android:minWidth="48dp"
+        android:contentDescription="Volver"
+        android:padding="0dp"
+        android:text="‹"
+        android:textColor="@color/fn_navy"
+        android:textSize="32sp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp" />
 
     <TextView
         android:id="@+id/tvScreenTitle"

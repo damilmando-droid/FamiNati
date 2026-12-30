@@ -9,6 +9,7 @@
         </activity>
         <activity android:name=".DashboardActivity" android:exported="false"/>
         <activity android:name=".AssociateManagementActivity" android:exported="false"/>
+        <activity android:name=".RetirementPreviewActivity" android:exported="false"/>
         <activity android:name=".AssociatePermissionsActivity" android:exported="false"/>
         <activity android:name=".MinorAccountsActivity" android:exported="false"/>
         <activity android:name=".AdminNotificationsActivity" android:exported="false"/>

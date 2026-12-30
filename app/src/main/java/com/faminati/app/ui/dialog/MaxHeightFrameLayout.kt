@@ -25,14 +25,16 @@ class MaxHeightFrameLayout @JvmOverloads constructor(
         }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        var heightSpec = heightMeasureSpec
-        if (maxHeightPx > 0) {
-            val mode = MeasureSpec.getMode(heightSpec)
-            val size = MeasureSpec.getSize(heightSpec)
-            if (mode != MeasureSpec.EXACTLY) {
-                val limited = if (mode == MeasureSpec.UNSPECIFIED) maxHeightPx else minOf(size, maxHeightPx)
-                heightSpec = MeasureSpec.makeMeasureSpec(limited, MeasureSpec.AT_MOST)
+        val heightSpec = if (maxHeightPx > 0) {
+            val available = MeasureSpec.getSize(heightMeasureSpec)
+            val limit = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+                maxHeightPx
+            } else {
+                minOf(available, maxHeightPx)
             }
+            MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST)
+        } else {
+            heightMeasureSpec
         }
         super.onMeasure(widthMeasureSpec, heightSpec)
     }

@@ -1,5 +1,6 @@
 package com.faminati.app.data.remote
 
+import android.util.Log
 import com.faminati.app.feature.loans.LoanForDisbursement
 import com.faminati.app.feature.cashbox.CashMovement
 import com.google.firebase.auth.FirebaseAuth
@@ -39,7 +40,7 @@ class LoanDisbursementRepository(
         natilleraId: String,
         onResult: (Result<List<LoanForDisbursement>>) -> Unit
     ) {
-        validateActiveAdmin(natilleraId) { adminResult ->
+        validateActiveAdmin(natilleraId, "validacion_admin_carga") { adminResult ->
             adminResult.fold(
                 onSuccess = { _ ->
                     firestore.collection("natilleras")
@@ -72,7 +73,7 @@ class LoanDisbursementRepository(
 
                             onResult(Result.success(loans))
                         }
-                        .addOnFailureListener { onResult(Result.failure(friendlyError(it))) }
+                        .addOnFailureListener { onResult(Result.failure(friendlyError(it, "carga_prestamos_pendientes"))) }
                 },
                 onFailure = { onResult(Result.failure(it)) }
             )
@@ -130,7 +131,7 @@ class LoanDisbursementRepository(
             return
         }
 
-        validateActiveAdmin(natilleraId) { adminResult ->
+        validateActiveAdmin(natilleraId, "validacion_admin_desembolso") { adminResult ->
             adminResult.fold(
                 onSuccess = { adminUid ->
                     val natilleraRef = firestore.collection("natilleras")
@@ -164,7 +165,6 @@ class LoanDisbursementRepository(
                             firestore.runTransaction { transaction ->
                                 // Todas las lecturas transaccionales van antes de escribir.
                                 val current = transaction.get(loanRef)
-                                val existingDisbursement = transaction.get(disbursementRef)
                                 val existingCashMovement = transaction.get(cashMovementRef)
                                 val controlCurrent = transaction.get(controlRef)
                                 val currentRevision = controlCurrent.getLong("revision") ?: 0L
@@ -178,30 +178,35 @@ class LoanDisbursementRepository(
 
                                 if (
                                     !current.exists() ||
-                                    current.getString("natilleraId") != natilleraId
+                                    current.getString("natilleraId") != natilleraId ||
+                                    current.getString("estado") != STATUS_PENDING
                                 ) {
                                     throw IllegalStateException(
-                                        "El préstamo no existe o no pertenece a esta natillera."
+                                        "Este préstamo ya fue procesado o no pertenece " +
+                                            "a esta natillera. Actualiza la pantalla."
                                     )
                                 }
 
                                 val currentAmount = current.getLong("montoAprobado")
-                                LoanDisbursementValidator.validatePendingDisbursement(
-                                    currentStatus = current.getString("estado"),
-                                    pendingStatus = STATUS_PENDING,
-                                    approvedAmount = currentAmount,
-                                    expectedAmount = loan.montoAprobado,
-                                    hasDisbursementRecord = existingDisbursement.exists(),
-                                    hasCashMovement = existingCashMovement.exists() ||
-                                        cashSnapshot.documents.any { it.id == loan.id }
-                                )
-                                // La validación anterior garantiza que no sea nulo ni inválido.
-                                // Kotlin no conserva esa garantía entre llamadas a funciones,
-                                // por eso obtenemos aquí un Long no nullable para los registros.
-                                val validatedAmount = currentAmount
-                                    ?: throw IllegalStateException(
-                                        "El monto aprobado del préstamo no es válido."
+                                if (
+                                    currentAmount == null ||
+                                    currentAmount <= 0L ||
+                                    currentAmount != loan.montoAprobado
+                                ) {
+                                    throw IllegalStateException(
+                                        "El monto aprobado cambió o no es válido. " +
+                                            "Actualiza la pantalla antes de continuar."
                                     )
+                                }
+
+                                if (existingCashMovement.exists() ||
+                                    cashSnapshot.documents.any { it.id == loan.id }
+                                ) {
+                                    throw IllegalStateException(
+                                        "Ya existe un movimiento de caja para este préstamo. " +
+                                            "Revisa la conciliación antes de continuar."
+                                    )
+                                }
 
                                 val responsibleUid =
                                     current.getString("responsableUid")
@@ -337,10 +342,15 @@ class LoanDisbursementRepository(
                                     totalEgresos
                                 )
 
-                                LoanDisbursementValidator.validateAvailableFunds(
-                                    availableBalance = availableBalance,
-                                    requestedAmount = validatedAmount
-                                )
+                                if (availableBalance < currentAmount) {
+                                    throw IllegalStateException(
+                                        "Fondos insuficientes para desembolsar este préstamo.\n\n" +
+                                            "Disponible en caja: $availableBalance COP\n" +
+                                            "Desembolso solicitado: $currentAmount COP\n" +
+                                            "Faltante: ${currentAmount - availableBalance} COP.\n\n" +
+                                            "El préstamo permanece pendiente de desembolso."
+                                    )
+                                }
 
                                 val updateLoan = mapOf<String, Any>(
                                     "estado" to STATUS_DISBURSED,
@@ -353,7 +363,7 @@ class LoanDisbursementRepository(
                                 val auditRecord = hashMapOf<String, Any>(
                                     "natilleraId" to natilleraId,
                                     "loanId" to loan.id,
-                                    "montoDesembolsado" to validatedAmount,
+                                    "montoDesembolsado" to currentAmount,
                                     "metodoDesembolso" to method,
                                     "referencia" to reference,
                                     "fechaDesembolso" to FieldValue.serverTimestamp(),
@@ -366,7 +376,7 @@ class LoanDisbursementRepository(
                                     "fuente" to CashMovement.SOURCE_LOAN_DISBURSEMENT,
                                     "categoria" to CashMovement.CATEGORY_LOAN_DISBURSEMENT,
                                     "concepto" to "Desembolso de préstamo · $responsibleName",
-                                    "monto" to validatedAmount,
+                                    "monto" to currentAmount,
                                     "medio" to method,
                                     "referencia" to reference,
                                     "nota" to "",
@@ -395,15 +405,15 @@ class LoanDisbursementRepository(
                                     onResult(Result.success(Unit))
                                 }
                                 .addOnFailureListener { exception ->
-                                    onResult(Result.failure(friendlyError(exception)))
+                                    onResult(Result.failure(friendlyError(exception, "transaccion_desembolso")))
                                 }
                         }
                         .addOnFailureListener { exception ->
-                            onResult(Result.failure(friendlyError(exception)))
+                            onResult(Result.failure(friendlyError(exception, "consulta_movimientos_caja")))
                         }
                         }
                         .addOnFailureListener { exception ->
-                            onResult(Result.failure(friendlyError(exception)))
+                            onResult(Result.failure(friendlyError(exception, "lectura_control_caja")))
                         }
                 },
                 onFailure = { error ->
@@ -416,6 +426,7 @@ class LoanDisbursementRepository(
     /** Verifica también los datos de autorización; el extra de la Activity no basta. */
     private fun validateActiveAdmin(
         natilleraId: String,
+        stage: String,
         onResult: (Result<String>) -> Unit
     ) {
         val uid = auth.currentUser?.uid
@@ -443,11 +454,22 @@ class LoanDisbursementRepository(
                     )))
                 }
             }
-            .addOnFailureListener { onResult(Result.failure(friendlyError(it))) }
+            .addOnFailureListener { onResult(Result.failure(friendlyError(it, stage))) }
     }
 
-    private fun friendlyError(exception: Exception): Exception {
-        val code = (exception as? FirebaseFirestoreException)?.code
+    /** Registra la excepción original para identificar la etapa y el código real de Firebase. */
+    private fun friendlyError(exception: Exception, stage: String): Exception {
+        val firestoreException = exception as? FirebaseFirestoreException
+        val code = firestoreException?.code
+
+        // El stack trace conserva la causa original que la interfaz normalmente oculta.
+        Log.e(
+            "FamiNatiDisbursement",
+            "Fallo en etapa=$stage; firestoreCode=${code ?: "NO_FIRESTORE_CODE"}; " +
+                "message=${exception.message}",
+            exception
+        )
+
         val message = when (code) {
             FirebaseFirestoreException.Code.PERMISSION_DENIED ->
                 "Firestore denegó el desembolso. Verifica que hayas publicado las reglas específicas de desembolso."

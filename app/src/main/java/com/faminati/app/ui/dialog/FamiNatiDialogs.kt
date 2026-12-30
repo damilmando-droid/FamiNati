@@ -112,7 +112,7 @@ object FamiNatiDialogs {
         // El formulario ocupa lo que necesite, pero nunca más de la mitad de la pantalla:
         // si es largo se desplaza y los botones del pie siempre quedan visibles.
         (contentFrame as? MaxHeightFrameLayout)?.maxHeightPx =
-            (activity.resources.displayMetrics.heightPixels * 0.5f).toInt()
+            (activity.resources.displayMetrics.heightPixels * 0.44f).toInt()
 
         if (content.parent is ViewGroup) {
             (content.parent as ViewGroup).removeView(content)

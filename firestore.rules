@@ -450,7 +450,8 @@ service cloud.firestore {
           "activo",
           "createdAt",
           "createdBy",
-          "permisos"
+          "permisos",
+          "menoresIds"
         ])
         && request.resource.data.keys().hasOnly([
           "uid",
@@ -461,7 +462,8 @@ service cloud.firestore {
           "activo",
           "createdAt",
           "createdBy",
-          "permisos"
+          "permisos",
+          "menoresIds"
         ])
         && request.resource.data.uid == userId
         && request.resource.data.nombre is string
@@ -475,15 +477,21 @@ service cloud.firestore {
         && request.resource.data.activo == true
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.createdAt == request.time
+        && request.resource.data.menoresIds is list
+        && request.resource.data.menoresIds.size() == 0
         && validPermissions(request.resource.data.permisos);
 
-      // El administrador solo puede cambiar el estado o los permisos
-      // de un asociado. No puede convertirlo en administrador.
+      // El administrador puede cambiar estado/permisos. El índice familiar
+      // solo puede crecer en una unidad cuando se aprueba conjuntamente
+      // la solicitud y se crea el perfil del menor correspondiente.
       allow update: if activeAdmin()
         && resource.data.natilleraId == adminNatilleraId()
         && resource.data.rol == "ASOCIADO"
         && request.resource.data.diff(resource.data)
-             .affectedKeys().hasOnly(["activo", "permisos"])
+             .affectedKeys().hasOnly([
+               "activo", "permisos", "menoresIds",
+               "ultimoMenorId", "ultimaSolicitudMenorId"
+             ])
         && (
           !request.resource.data.diff(resource.data)
               .affectedKeys().hasAny(["activo"])
@@ -493,6 +501,44 @@ service cloud.firestore {
           !request.resource.data.diff(resource.data)
               .affectedKeys().hasAny(["permisos"])
           || validPermissions(request.resource.data.permisos)
+        )
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(["menoresIds", "ultimoMenorId", "ultimaSolicitudMenorId"])
+          || (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasAll(["menoresIds", "ultimoMenorId", "ultimaSolicitudMenorId"])
+            && request.resource.data.menoresIds is list
+            && resource.data.get("menoresIds", []) is list
+            && request.resource.data.menoresIds.size()
+                 == resource.data.get("menoresIds", []).size() + 1
+            && request.resource.data.menoresIds.hasAll(
+                 resource.data.get("menoresIds", [])
+               )
+            && request.resource.data.menoresIds.hasAny([
+                 request.resource.data.ultimoMenorId
+               ])
+            && request.resource.data.ultimoMenorId is string
+            && request.resource.data.ultimaSolicitudMenorId is string
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/solicitudesMenores/$(request.resource.data.ultimaSolicitudMenorId)
+            ).data.estado == "APROBADA"
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/solicitudesMenores/$(request.resource.data.ultimaSolicitudMenorId)
+            ).data.menorId == request.resource.data.ultimoMenorId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/solicitudesMenores/$(request.resource.data.ultimaSolicitudMenorId)
+            ).data.responsableUid == userId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/menores/$(request.resource.data.ultimoMenorId)
+            ).data.solicitudId == request.resource.data.ultimaSolicitudMenorId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/menores/$(request.resource.data.ultimoMenorId)
+            ).data.responsableUid == userId
+            && getAfter(
+              /databases/$(database)/documents/natilleras/$(adminNatilleraId())/menores/$(request.resource.data.ultimoMenorId)
+            ).data.natilleraId == adminNatilleraId()
+          )
         );
 
       allow delete: if false;
@@ -651,6 +697,13 @@ service cloud.firestore {
             && getAfter(
               /databases/$(database)/documents/natilleras/$(natilleraId)/menores/$(request.resource.data.menorId)
             ).data.natilleraId == natilleraId
+            && getAfter(profilePath(resource.data.responsableUid)).data.menoresIds.hasAny([
+              request.resource.data.menorId
+            ])
+            && getAfter(profilePath(resource.data.responsableUid)).data.ultimoMenorId
+                 == request.resource.data.menorId
+            && getAfter(profilePath(resource.data.responsableUid)).data.ultimaSolicitudMenorId
+                 == solicitudId
           )
           ||
           (
@@ -731,7 +784,11 @@ service cloud.firestore {
         ).data.estado == "APROBADA"
         && getAfter(
           /databases/$(database)/documents/natilleras/$(natilleraId)/solicitudesMenores/$(request.resource.data.solicitudId)
-        ).data.menorId == menorId;
+        ).data.menorId == menorId
+        && getAfter(profilePath(request.resource.data.responsableUid)).data.menoresIds.hasAny([menorId])
+        && getAfter(profilePath(request.resource.data.responsableUid)).data.ultimoMenorId == menorId
+        && getAfter(profilePath(request.resource.data.responsableUid)).data.ultimaSolicitudMenorId
+             == request.resource.data.solicitudId;
 
       // Solo el administrador puede activar o desactivar la cuenta.
       allow update: if activeAdminFor(natilleraId)
@@ -2213,6 +2270,55 @@ service cloud.firestore {
         && request.resource.data.checkedAt == request.time;
 
       allow delete: if false;
+    }
+
+    // =========================================================
+    // LIQUIDACIONES DE RETIRO: snapshot histórico aprobado.
+    // Esta regla NO autoriza desactivar perfiles ni crear movimientos de Caja.
+    // =========================================================
+    match /natilleras/{natilleraId}/liquidacionesRetiro/{liquidacionId} {
+      allow get, list: if activeAdminFor(natilleraId);
+
+      allow create: if activeAdminFor(natilleraId)
+        && request.resource.data.keys().hasOnly([
+          "liquidacionId", "natilleraId", "responsableUid", "responsableNombre",
+          "menoresIds", "retiroAnticipado", "ahorrosPorTitular", "deudasPorTitular",
+          "compensacionesPorTitular", "entregaPorTitular",
+          "cuentasPorCobrarPorTitular", "totalEntregar", "totalCuentaPorCobrar",
+          "estado", "aprobadaPor", "creadaAt"
+        ])
+        && request.resource.data.keys().hasAll([
+          "liquidacionId", "natilleraId", "responsableUid", "responsableNombre",
+          "menoresIds", "retiroAnticipado", "ahorrosPorTitular", "deudasPorTitular",
+          "compensacionesPorTitular", "entregaPorTitular",
+          "cuentasPorCobrarPorTitular", "totalEntregar", "totalCuentaPorCobrar",
+          "estado", "aprobadaPor", "creadaAt"
+        ])
+        && request.resource.data.liquidacionId == liquidacionId
+        && request.resource.data.natilleraId == natilleraId
+        && request.resource.data.responsableUid is string
+        && request.resource.data.responsableNombre is string
+        && request.resource.data.menoresIds is list
+        && request.resource.data.retiroAnticipado is bool
+        && request.resource.data.ahorrosPorTitular is map
+        && request.resource.data.deudasPorTitular is map
+        && request.resource.data.compensacionesPorTitular is map
+        && request.resource.data.entregaPorTitular is map
+        && request.resource.data.cuentasPorCobrarPorTitular is map
+        && request.resource.data.totalEntregar is int
+        && request.resource.data.totalEntregar >= 0
+        && request.resource.data.totalCuentaPorCobrar is int
+        && request.resource.data.totalCuentaPorCobrar >= 0
+        && request.resource.data.estado == "APROBADA"
+        && request.resource.data.aprobadaPor == request.auth.uid
+        && request.resource.data.creadaAt == request.time
+        && get(/databases/$(database)/documents/users/$(request.resource.data.responsableUid)).data.natilleraId == natilleraId
+        && get(/databases/$(database)/documents/users/$(request.resource.data.responsableUid)).data.rol == "ASOCIADO"
+        && get(/databases/$(database)/documents/users/$(request.resource.data.responsableUid)).data.activo == true;
+
+      // El snapshot aprobado es inmutable. Las correcciones se harán mediante
+      // un nuevo documento de ajuste, nunca sobrescribiendo esta constancia.
+      allow update, delete: if false;
     }
 
     // =========================================================

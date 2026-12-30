@@ -9,7 +9,29 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="8dp">
+        android:padding="4dp">
+
+        <TextView
+            android:id="@+id/tvSavingsSupport"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:background="@color/fn_background"
+            android:padding="12dp"
+            android:textColor="@color/fn_navy"
+            android:textSize="13sp"
+            android:lineSpacingExtra="2dp" />
+
+        <TextView
+            android:id="@+id/tvSavingsWarning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@color/fn_danger_soft"
+            android:padding="12dp"
+            android:textColor="@color/fn_danger"
+            android:textSize="13sp"
+            android:visibility="gone" />
 
         <TextView
             android:layout_width="match_parent"

@@ -187,6 +187,8 @@ class AssociateManagementActivity : AppCompatActivity() {
             row.findViewById<SwitchMaterial>(R.id.switchActive)
         val permissionsButton =
             row.findViewById<View>(R.id.btnPermissions)
+        val retirementButton =
+            row.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnPrepareRetirement)
 
         name.text = associate.nombre
         status.text = if (associate.activo) {
@@ -208,6 +210,18 @@ class AssociateManagementActivity : AppCompatActivity() {
 
         activeSwitch.setOnCheckedChangeListener { _, isChecked ->
             viewModel.updateActive(associate, isChecked)
+        }
+
+        retirementButton.isEnabled = !isBusy && associate.activo
+        retirementButton.setOnClickListener {
+            startActivity(
+                Intent(this, RetirementPreviewActivity::class.java).apply {
+                    putExtra(RetirementPreviewActivity.EXTRA_NATILLERA, natilleraId)
+                    putExtra(RetirementPreviewActivity.EXTRA_ASSOCIATE_UID, associate.uid)
+                    putExtra(RetirementPreviewActivity.EXTRA_ASSOCIATE_NAME, associate.nombre)
+                    putExtra(RetirementPreviewActivity.EXTRA_ROLE, "ADMIN")
+                }
+            )
         }
 
         permissionsButton.isEnabled = !isBusy

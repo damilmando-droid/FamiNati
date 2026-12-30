@@ -58,6 +58,18 @@
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnPrepareRetirement"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:layout_marginTop="8dp"
+            android:text="Preparar liquidación de retiro"
+            android:textAllCaps="false"
+            android:textColor="@color/fn_navy"
+            app:icon="@android:drawable/ic_menu_info_details"
+            app:iconTint="@color/fn_navy" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnPermissions"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"

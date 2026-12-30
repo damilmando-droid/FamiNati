@@ -563,45 +563,107 @@ class LoanRequestRepository(
             }
         }
 
-        val batch = firestore.batch()
-        batch.set(loanRef, loanData)
-        batch.update(
-            requestRef,
-            mapOf(
-                "estado" to "APROBADA",
-                "reviewedAt" to FieldValue.serverTimestamp(),
-                "reviewedBy" to adminUid,
-                "loanId" to loanRef.id,
-                "notaAdministrador" to normalizedNote
-            )
-        )
-        batch.set(
-            notificationRef,
-            notificationData(
-                natilleraId = natilleraId,
-                request = request,
-                status = "APROBADA",
-                note = normalizedNote,
-                title = "Solicitud de préstamo aprobada",
-                message = notificationMessage
-            )
-        )
+        // Captura una revisión de caja antes de leer el libro. Todas las operaciones
+        // financieras incrementan controlCaja/control; la transacción rechazará
+        // esta aprobación si la caja cambia mientras se calcula el disponible.
+        val controlRef = CashboxConcurrency.document(firestore, natilleraId)
+        controlRef.get()
+            .addOnSuccessListener { controlBefore ->
+                val expectedRevision = controlBefore.getLong("revision") ?: 0L
+                val cashCollection = firestore.collection("natilleras")
+                    .document(natilleraId)
+                    .collection("movimientosCaja")
 
-        batch.commit()
-            .addOnSuccessListener {
-                onResult(Result.success(
-                    LoanApprovalResult(
-                        loanId = loanRef.id,
-                        interesTotal = totalInterest,
-                        totalAPagar = totalToPay,
-                        cuotaBase = baseInstallment,
-                        ultimaCuota = lastInstallment
-                    )
-                ))
+                cashCollection.whereEqualTo("natilleraId", natilleraId)
+                    .get()
+                    .addOnSuccessListener { cashSnapshot ->
+                        val availableBalance = try {
+                            CashboxBalanceCalculator.calculate(
+                                cashSnapshot.documents.map { movement ->
+                                    CashboxBalanceCalculator.Movement(
+                                        id = movement.id,
+                                        amount = movement.getLong("monto"),
+                                        type = movement.getString("tipo"),
+                                        source = movement.getString("fuente"),
+                                        category = movement.getString("categoria")
+                                    )
+                                }
+                            )
+                        } catch (exception: Exception) {
+                            onResult(Result.failure(friendlyError(exception)))
+                            return@addOnSuccessListener
+                        }
+
+                        if (availableBalance < approvedAmount) {
+                            onResult(Result.failure(IllegalStateException(
+                                "Fondos insuficientes para aprobar este préstamo.\n\n" +
+                                    "Disponible en caja: $availableBalance COP\n" +
+                                    "Capital que deseas aprobar: $approvedAmount COP\n" +
+                                    "Faltante: ${approvedAmount - availableBalance} COP.\n\n" +
+                                    "La solicitud permanece pendiente. Registra ingresos o reduce el capital aprobado."
+                            )))
+                            return@addOnSuccessListener
+                        }
+
+                        firestore.runTransaction { transaction ->
+                            val currentControl = transaction.get(controlRef)
+                            val currentRevision = currentControl.getLong("revision") ?: 0L
+                            if (currentRevision != expectedRevision) {
+                                throw IllegalStateException(
+                                    "La caja cambió mientras se verificaban los fondos. " +
+                                        "Actualiza la información e intenta aprobar nuevamente."
+                                )
+                            }
+
+                            val currentRequest = transaction.get(requestRef)
+                            val currentStatus = currentRequest.getString("estado")
+                            if (currentStatus != "PENDIENTE" && currentStatus != "EN_REVISION") {
+                                throw IllegalStateException("Esta solicitud ya fue procesada.")
+                            }
+
+                            CashboxConcurrency.increment(
+                                transaction = transaction,
+                                controlRef = controlRef,
+                                snapshot = currentControl,
+                                natilleraId = natilleraId,
+                                adminUid = adminUid
+                            )
+                            transaction.set(loanRef, loanData)
+                            transaction.update(
+                                requestRef,
+                                mapOf(
+                                    "estado" to "APROBADA",
+                                    "reviewedAt" to FieldValue.serverTimestamp(),
+                                    "reviewedBy" to adminUid,
+                                    "loanId" to loanRef.id,
+                                    "notaAdministrador" to normalizedNote
+                                )
+                            )
+                            transaction.set(
+                                notificationRef,
+                                notificationData(
+                                    natilleraId = natilleraId,
+                                    request = request,
+                                    status = "APROBADA",
+                                    note = normalizedNote,
+                                    title = "Solicitud de préstamo aprobada",
+                                    message = notificationMessage
+                                )
+                            )
+                            LoanApprovalResult(
+                                loanId = loanRef.id,
+                                interesTotal = totalInterest,
+                                totalAPagar = totalToPay,
+                                cuotaBase = baseInstallment,
+                                ultimaCuota = lastInstallment
+                            )
+                        }
+                            .addOnSuccessListener { approval -> onResult(Result.success(approval)) }
+                            .addOnFailureListener { exception -> onResult(Result.failure(friendlyError(exception))) }
+                    }
+                    .addOnFailureListener { exception -> onResult(Result.failure(friendlyError(exception))) }
             }
-            .addOnFailureListener { exception ->
-                onResult(Result.failure(friendlyError(exception)))
-            }
+            .addOnFailureListener { exception -> onResult(Result.failure(friendlyError(exception))) }
     }
 
     /**
